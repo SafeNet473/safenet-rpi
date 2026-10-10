@@ -4,3 +4,7 @@ managed_components/
 sdkconfig
 sdkconfig.old
 *.pyc
+
+# clangd: merged compile DB (regenerate with tools/compdb.py)
+compile_commands.json
+.cache/

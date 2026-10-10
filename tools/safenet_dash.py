@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""SafeNet walk-test dashboard.
+
+Reads the root ESP's console (safenet_esp, role ROOT) and serves a live page:
+where each wearable is, the health of every anchor's mesh link, and every
+message the root receives. Open it in a browser on this PC, or on a phone on
+the same network.
+
+Standard library only. Usage:
+    python3 tools/safenet_dash.py                  # the only /dev/ttyUSB* port
+    python3 tools/safenet_dash.py -p /dev/ttyUSB3  # explicit root port
+    python3 tools/safenet_dash.py --http 8080
+
+Everything the root prints is also saved to logs/raw/walk_<date>.log with
+the PC's wall-clock time, for the write-up.
+
+Health rules (anchors send a HELLO every 3 s):
+    HELLO age   ok <= 5 s, weak <= 10 s, LOST > 10 s or disconnected
+    link RSSI   ok >= -70 dBm, weak >= -80 dBm, bad below (Test 2: below
+                about -83 dBm a hop stops being usable)
+    queued > 0  frames waiting to reach the root
+"""
+
+import argparse
+import collections
+import glob
+import json
+import os
+import re
+import socket
+import sys
+import termios
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LOG_DIR = os.path.join(HERE, "..", "logs", "raw")
+
+# Anchor ESPs from the board inventory; HELLO/ATTACH lines override this.
+KNOWN = {
+    "00:70:07:ad:7a:20": 1,
+    "20:50:0d:17:ff:88": 2,
+    "04:b2:47:54:bd:2c": 3,
+}
+
+KV_RE = re.compile(r"(\w+)=(\S+)")
+SN_RE = re.compile(r"^SN t=(?P<t>[\d.]+) (?P<kind>[A-Z]+)\s*(?P<rest>.*)$")
+CHILD_RE = re.compile(r"<CHILD_(?P<what>CONNECTED|DISCONNECTED)> (?P<mac>[0-9a-f:]{17})")
+LEAVE_RE = re.compile(r"station: (?P<mac>[0-9a-f:]{17}) leave.*reason = (?P<reason>\d+)")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def open_serial(path, baud=termios.B115200):
+    """Open a tty in raw mode (what pyserial would do for us)."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOCTTY)
+    attrs = termios.tcgetattr(fd)
+    attrs[0] = 0
+    attrs[1] = 0
+    attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+    attrs[3] = 0
+    attrs[4] = attrs[5] = baud
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    return os.fdopen(fd, "rb", buffering=0)
+
+
+class State:
+    def __init__(self, port):
+        self.lock = threading.Lock()
+        self.port = port
+        self.serial_ok = False
+        self.last_line = 0.0
+        self.root_boots = 0
+        self.stat = {}
+        self.anchors = {}   # mac -> dict
+        self.wearables = {}  # id -> dict
+        self.events = collections.deque(maxlen=300)
+
+    def anchor(self, mac):
+        a = self.anchors.get(mac)
+        if a is None:
+            a = self.anchors[mac] = {
+                "mac": mac, "id": KNOWN.get(mac), "connected": False,
+                "last_hello": 0.0, "layer": None, "rssi": None, "q": 0,
+                "up": None, "uok": 0, "ubad": 0, "hellos": 0, "gaps": 0,
+                "disconnects": 0, "last_reason": None,
+            }
+        return a
+
+    def event(self, kind, text):
+        self.events.appendleft({"wall": time.time(), "kind": kind, "text": text})
+
+    def name(self, mac):
+        a = self.anchors.get(mac)
+        return f"Anchor {a['id']}" if a and a["id"] else mac
+
+    def feed(self, line):
+        now = time.time()
+        with self.lock:
+            self.last_line = now
+            if "-> role ROOT" in line:
+                self.root_boots += 1
+                for a in self.anchors.values():
+                    a["connected"] = False
+                self.event("root", "Root (re)booted")
+                return
+
+            m = LEAVE_RE.search(line)
+            if m:
+                self.anchor(m["mac"])["last_reason"] = int(m["reason"])
+                return
+
+            m = CHILD_RE.search(line)
+            if m:
+                a = self.anchor(m["mac"])
+                if m["what"] == "CONNECTED":
+                    a["connected"] = True
+                    self.event("mesh", f"{self.name(a['mac'])} joined the root")
+                else:
+                    a["connected"] = False
+                    a["disconnects"] += 1
+                    why = f" (reason {a['last_reason']})" if a["last_reason"] else ""
+                    self.event("bad", f"{self.name(a['mac'])} dropped from the root{why}")
+                return
+
+            if line.startswith("STAT ") and "role=ROOT" in line:
+                self.stat = dict(KV_RE.findall(line))
+                return
+
+            m = SN_RE.match(line)
+            if not m:
+                return
+            kind, kv = m["kind"], dict(KV_RE.findall(m["rest"]))
+
+            if kind == "HELLO":
+                a = self.anchor(kv["mac"])
+                if a["last_hello"] and now - a["last_hello"] > 4.5:
+                    a["gaps"] += 1
+                a["last_hello"] = now
+                a["connected"] = True
+                a["hellos"] += 1
+                if kv.get("a", "255") != "255":
+                    a["id"] = int(kv["a"])
+                for k in ("layer", "rssi", "q", "up", "uok", "ubad"):
+                    a[k] = int(kv[k])
+                return
+
+            if kind in ("ATTACH", "MOVE") and "mac" in kv:
+                aid = int(kv["a"].split("->")[-1])
+                self.anchor(kv["mac"])["id"] = aid
+                w = self.wearables.setdefault(kv["w"], {"moves": 0})
+                if kind == "MOVE":
+                    w["moves"] += 1
+                w.update(anchor=aid, state="attached", cnt=int(kv["cnt"]),
+                         rssi=int(kv["rssi"]), since=now)
+                if kind == "MOVE":
+                    self.event("move", f"Wearable {kv['w']} moved Anchor {kv['a'].replace('->', ' → Anchor ')}"
+                               f"  ({kv['rssi']} dBm)")
+                else:
+                    self.event("attach", f"Wearable {kv['w']} at Anchor {aid}  ({kv['rssi']} dBm, cnt {kv['cnt']})")
+            elif kind == "DETACH":
+                w = self.wearables.setdefault(kv["w"], {"moves": 0})
+                w.update(state="detached", since=now)
+                self.event("detach", f"Wearable {kv['w']} left Anchor {kv['a']}  (cnt {kv['cnt']})")
+            elif kind == "STALE":
+                self.event("stale", "Ignored late " + m["rest"])
+            elif kind == "DUP":
+                self.event("dup", "Duplicate dropped: " + m["rest"])
+            elif kind == "MSG":
+                self.event("msg", "Message " + m["rest"])
+
+    def snapshot(self):
+        now = time.time()
+        with self.lock:
+            return {
+                "now": now,
+                "port": self.port,
+                "serial_ok": self.serial_ok,
+                "line_age": now - self.last_line if self.last_line else None,
+                "root_boots": self.root_boots,
+                "stat": self.stat,
+                "anchors": [
+                    dict(a, hello_age=(now - a["last_hello"]) if a["last_hello"] else None)
+                    for a in sorted(self.anchors.values(), key=lambda a: (a["id"] or 99, a["mac"]))
+                ],
+                "wearables": [
+                    dict(w, id=k, age=now - w["since"]) for k, w in sorted(self.wearables.items())
+                    if "since" in w
+                ],
+                "events": list(self.events)[:120],
+            }
+
+
+def reader(state, log):
+    while True:
+        try:
+            with open_serial(state.port) as f:
+                with state.lock:
+                    state.serial_ok = True
+                    state.event("root", f"Reading root console on {state.port}")
+                buf = b""
+                while True:
+                    chunk = f.read(4096)
+                    if not chunk:
+                        time.sleep(0.02)
+                        continue
+                    buf += chunk
+                    *lines, buf = buf.split(b"\n")
+                    for raw in lines:
+                        line = ANSI_RE.sub("", raw.decode(errors="replace")).strip()
+                        if line:
+                            log.write(f"{time.strftime('%H:%M:%S')} {line}\n")
+                            state.feed(line)
+                    log.flush()
+        except OSError as e:
+            with state.lock:
+                if state.serial_ok:
+                    state.event("bad", f"Root serial lost: {e}")
+                state.serial_ok = False
+            time.sleep(1)
+
+
+PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SafeNet Walk Test</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--fg:#1b1e23;--mut:#6b7280;--line:#e5e7eb;
+--ok:#15803d;--okb:#dcfce7;--warn:#a16207;--warnb:#fef3c7;--bad:#b91c1c;--badb:#fee2e2;--acc:#1d4ed8}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b21;--fg:#e8eaed;--mut:#9aa0a6;
+--line:#2a2f37;--ok:#4ade80;--okb:#12351f;--warn:#fbbf24;--warnb:#3a2e0b;--bad:#f87171;--badb:#3d1414;--acc:#7aa2ff}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);
+font:15px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:1100px;margin:0 auto;padding:16px}
+h1{font-size:18px;margin:0}h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:20px 0 8px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.mut{color:var(--mut)}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
+.banner{margin-top:12px;padding:14px 16px;border-radius:10px;font-weight:600;font-size:17px}
+.ok{background:var(--okb);color:var(--ok)}.warn{background:var(--warnb);color:var(--warn)}.bad{background:var(--badb);color:var(--bad)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px}
+.where{font-size:30px;font-weight:700;margin:4px 0}
+.pill{display:inline-block;padding:2px 8px;border-radius:99px;font-size:12px;font-weight:600}
+.row{display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px dashed var(--line)}.row:last-child{border:0}
+.anc{border-left:5px solid var(--line)}.anc.ok{border-left-color:var(--ok);background:var(--card);color:var(--fg)}
+.anc.warn{border-left-color:var(--warn);background:var(--card);color:var(--fg)}.anc.bad{border-left-color:var(--bad);background:var(--card);color:var(--fg)}
+.anc h3{margin:0 0 2px;font-size:16px;display:flex;justify-content:space-between;align-items:center}
+.room{width:100%;border:1px solid var(--line);background:transparent;color:var(--fg);border-radius:6px;padding:3px 6px;margin:4px 0 8px;font:inherit}
+.meter{height:8px;border-radius:4px;background:var(--line);overflow:hidden;margin:6px 0}
+.meter i{display:block;height:100%}
+.log{max-height:420px;overflow:auto}.ev{display:flex;gap:10px;padding:4px 0;border-bottom:1px solid var(--line)}
+.ev .t{flex:none;width:64px}.k-move,.k-attach{color:var(--acc);font-weight:600}.k-detach{color:var(--mut)}
+.k-bad{color:var(--bad);font-weight:600}.k-stale,.k-dup{color:var(--warn)}.k-root,.k-mesh{color:var(--ok)}
+button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;padding:4px 10px;cursor:pointer}
+</style></head><body><main>
+<div class="top"><h1>SafeNet walk test</h1>
+<div><span id="root" class="mut mono"></span> <button id="snd">🔕 sound off</button></div></div>
+<div id="banner" class="banner">Waiting for the root…</div>
+<h2>Wearables</h2><div id="wear" class="grid"></div>
+<h2>Anchors (mesh health)</h2><div id="anc" class="grid"></div>
+<h2>Messages at the root</h2><div class="card log" id="log"></div>
+<p class="mut" style="font-size:12px">Link RSSI: green ≥ −70 dBm, yellow ≥ −80, red below (a hop stops being usable
+around −83). HELLO every 3 s: yellow after 5 s, LOST after 10 s. Type a room name under each anchor; it stays in this browser.</p>
+</main><script>
+const $=id=>document.getElementById(id);
+let sound=false, lastBad=new Set(), actx=null;
+try{sound=localStorage.getItem('snd')==='1'}catch(e){}
+function sndLabel(){$('snd').textContent=sound?'🔔 sound on':'🔕 sound off'}sndLabel();
+$('snd').onclick=()=>{sound=!sound;try{localStorage.setItem('snd',sound?'1':'0')}catch(e){}
+ if(sound&&!actx)actx=new (window.AudioContext||window.webkitAudioContext)();sndLabel()};
+function beep(f){if(!sound||!actx)return;const o=actx.createOscillator(),g=actx.createGain();
+ o.frequency.value=f;o.connect(g);g.connect(actx.destination);g.gain.value=.15;o.start();o.stop(actx.currentTime+.25)}
+function room(mac){try{return localStorage.getItem('room:'+mac)||''}catch(e){return ''}}
+function label(id,mac){const r=room(mac);return (id?'Anchor '+id:mac)+(r?' · '+r:'')}
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function health(a){
+ const age=a.hello_age;
+ if(!a.connected&&(age===null||age>10))return['bad','LOST'];
+ if(age===null)return['warn','no HELLO yet'];
+ if(age>10)return['bad','LOST'];
+ if(age>5)return['warn','late'];
+ if(a.rssi!==null&&a.rssi<-80)return['bad','weak link'];
+ if(a.rssi!==null&&a.rssi<-70)return['warn','fair link'];
+ if(a.q>0)return['warn','backlog'];
+ return['ok','healthy'];}
+function meter(r){if(r===null)return'';const p=Math.max(0,Math.min(100,(r+95)/50*100));
+ const c=r>=-70?'var(--ok)':r>=-80?'var(--warn)':'var(--bad)';return`<div class="meter"><i style="width:${p}%;background:${c}"></i></div>`}
+function ago(s){return s===null||s===undefined?'—':s<60?s.toFixed(0)+' s':(s/60).toFixed(1)+' min'}
+let editing=false;
+async function tick(){
+ let s;try{s=await (await fetch('state')).json()}catch(e){$('banner').className='banner bad';$('banner').textContent='Dashboard server not reachable';return}
+ $('root').textContent=`${s.port} · ${s.serial_ok?'connected':'NOT connected'} · last line ${ago(s.line_age)} ago · rx ${s.stat.rx||0} dup ${s.stat.dup||0} stale ${s.stat.stale||0}`;
+ // banner
+ const hs=s.anchors.map(a=>[a,health(a)]);const bad=hs.filter(x=>x[1][0]==='bad'),warn=hs.filter(x=>x[1][0]==='warn');
+ let cls='ok',txt=`Mesh healthy · ${hs.length} anchor${hs.length==1?'':'s'} reporting`;
+ if(!s.serial_ok||s.line_age===null||s.line_age>12){cls='bad';txt='Root silent: check the root ESP and its USB cable'}
+ else if(!hs.length){cls='warn';txt='Root is up, no anchors heard yet'}
+ else if(bad.length){cls='bad';txt=bad.map(x=>`${label(x[0].id,x[0].mac)}: ${x[1][1]}`).join(' · ')+' — move it closer to the root or to another anchor'}
+ else if(warn.length){cls='warn';txt=warn.map(x=>`${label(x[0].id,x[0].mac)}: ${x[1][1]}`).join(' · ')}
+ $('banner').className='banner '+cls;$('banner').textContent=txt;
+ const nowBad=new Set(bad.map(x=>x[0].mac));for(const m of nowBad)if(!lastBad.has(m))beep(330);lastBad=nowBad;
+ // wearables
+ $('wear').innerHTML=s.wearables.length?s.wearables.map(w=>{const mac=(s.anchors.find(a=>a.id===w.anchor)||{}).mac;
+  return`<div class="card"><div class="mut">Wearable ${esc(w.id)}</div>
+  <div class="where">${w.state==='attached'?esc(label(w.anchor,mac)):'not connected'}</div>
+  <div class="row"><span>State</span><span class="pill ${w.state==='attached'?'ok':'warn'}">${w.state}</span></div>
+  <div class="row"><span>RSSI at anchor</span><span>${w.rssi??'—'} dBm</span></div>
+  <div class="row"><span>Since</span><span>${ago(w.age)}</span></div>
+  <div class="row"><span>Moves</span><span>${w.moves}</span></div></div>`}).join(''):'<div class="card mut">No wearable seen yet. Power-cycle it near an anchor.</div>';
+ // anchors (don't redraw while typing a room name)
+ if(!editing){$('anc').innerHTML=hs.map(([a,[c,t]])=>`<div class="card anc ${c}">
+  <h3><span>${a.id?'Anchor '+a.id:'Anchor ?'}</span><span class="pill ${c}">${t}</span></h3>
+  <div class="mut mono">${a.mac}</div>
+  <input class="room" data-mac="${a.mac}" placeholder="room…" value="${esc(room(a.mac))}">
+  <div class="row"><span>Link to parent</span><span>${a.rssi??'—'} dBm</span></div>${meter(a.rssi)}
+  <div class="row"><span>Last HELLO</span><span>${ago(a.hello_age)} ago</span></div>
+  <div class="row"><span>Mesh layer</span><span>${a.layer??'—'}${a.layer>2?' (via another anchor)':''}</span></div>
+  <div class="row"><span>Queued / missed / drops</span><span>${a.q} / ${a.gaps} / ${a.disconnects}</span></div>
+  <div class="row"><span>nRF frames ok / bad</span><span>${a.uok} / ${a.ubad}</span></div>
+  <div class="row"><span>Uptime</span><span>${ago(a.up)}</span></div></div>`).join('')||'<div class="card mut">No anchors yet.</div>';
+  document.querySelectorAll('.room').forEach(i=>{i.onfocus=()=>editing=true;
+   i.onblur=()=>{editing=false;try{localStorage.setItem('room:'+i.dataset.mac,i.value)}catch(e){}};
+   i.onkeydown=e=>{if(e.key==='Enter')i.blur()}});}
+ // log
+ $('log').innerHTML=s.events.map(e=>`<div class="ev"><span class="t mut mono">${new Date(e.wall*1000).toLocaleTimeString()}</span>
+  <span class="k-${e.kind}">${esc(e.text)}</span></div>`).join('')||'<span class="mut">Nothing yet.</span>';
+ if(s.events.length&&s.events[0].kind==='move'&&s.events[0].wall>(window._lm||0)){window._lm=s.events[0].wall;beep(880)}
+}
+tick();setInterval(tick,700);
+</script></body></html>
+"""
+
+
+def make_handler(state):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/state"):
+                body = json.dumps(state.snapshot()).encode()
+                ctype = "application/json"
+            elif self.path in ("/", "/index.html"):
+                body = PAGE.encode()
+                ctype = "text/html; charset=utf-8"
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    return Handler
+
+
+def lan_ips():
+    ips = set()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))  # no packet is sent
+        ips.add(s.getsockname()[0])
+        s.close()
+    except OSError:
+        pass
+    return sorted(ips)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("-p", "--port", help="root ESP serial port (default: the only /dev/ttyUSB*)")
+    ap.add_argument("--http", type=int, default=8080, help="dashboard port (default 8080)")
+    args = ap.parse_args()
+
+    port = args.port
+    if not port:
+        ports = sorted(glob.glob("/dev/ttyUSB*"))
+        if len(ports) != 1:
+            sys.exit(f"found {len(ports) or 'no'} /dev/ttyUSB* ports {ports}; pick the root with -p")
+        port = ports[0]
+
+    os.makedirs(LOG_DIR, exist_ok=True)
+    log_path = os.path.join(LOG_DIR, time.strftime("walk_%Y-%m-%d_%H%M%S.log"))
+    log = open(log_path, "a")
+
+    state = State(port)
+    threading.Thread(target=reader, args=(state, log), daemon=True).start()
+    server = ThreadingHTTPServer(("0.0.0.0", args.http), make_handler(state))
+
+    print(f"Root console: {port}")
+    print(f"Raw log:      {os.path.relpath(log_path)}")
+    print(f"Dashboard:    http://localhost:{args.http}/")
+    for ip in lan_ips():
+        print(f"  on a phone: http://{ip}:{args.http}/   (same network; the firewall must allow it)")
+    print("Ctrl-C quits.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
