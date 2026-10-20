@@ -74,6 +74,7 @@ class State:
         self.stat = {}
         self.anchors = {}   # mac -> dict
         self.wearables = {}  # id -> dict
+        self.alerts = []     # falls, newest last; ack is shared by every viewer
         self.events = collections.deque(maxlen=300)
 
     def anchor(self, mac):
@@ -166,6 +167,18 @@ class State:
                 self.event("stale", "Ignored late " + m["rest"])
             elif kind == "DUP":
                 self.event("dup", "Duplicate dropped: " + m["rest"])
+            elif kind == "ALERT":
+                # Every anchor in range relays the same fall; (w, seq) is the fall.
+                if any(x["w"] == kv["w"] and x["seq"] == kv["seq"] for x in self.alerts):
+                    return
+                aid = int(kv["a"])
+                self.alerts.append({"n": len(self.alerts) + 1, "w": kv["w"], "seq": kv["seq"],
+                                    "anchor": aid, "kind": kv.get("kind", "FALL"),
+                                    "rssi": kv.get("rssi"), "wall": now, "acked": None})
+                w = self.wearables.setdefault(kv["w"], {"moves": 0})
+                w.setdefault("state", "attached")
+                w.update(anchor=aid, since=now)
+                self.event("bad", f"{kv.get('kind', 'FALL')}: Wearable {kv['w']} at Anchor {aid}")
             elif kind == "MSG":
                 self.event("msg", "Message " + m["rest"])
 
@@ -188,12 +201,18 @@ class State:
                     if "since" in w
                 ],
                 "events": list(self.events)[:120],
+                "alerts": [dict(x, age=now - x["wall"]) for x in self.alerts[-20:]],
             }
 
 
-def reader(state, log):
+def reader(state, log, auto_port):
     while True:
         try:
+            if auto_port:
+                # A replug can come back under a new ttyUSB number.
+                ports = sorted(glob.glob("/dev/ttyUSB*"))
+                if len(ports) == 1:
+                    state.port = ports[0]
             with open_serial(state.port) as f:
                 with state.lock:
                     state.serial_ok = True
@@ -202,6 +221,9 @@ def reader(state, log):
                 while True:
                     chunk = f.read(4096)
                     if not chunk:
+                        # An unplugged tty reads empty forever instead of raising.
+                        if os.fstat(f.fileno()).st_nlink == 0:
+                            raise OSError("device unplugged")
                         time.sleep(0.02)
                         continue
                     buf += chunk
@@ -251,11 +273,25 @@ h1{font-size:18px;margin:0}h2{font-size:13px;text-transform:uppercase;letter-spa
 .log{max-height:420px;overflow:auto}.ev{display:flex;gap:10px;padding:4px 0;border-bottom:1px solid var(--line)}
 .ev .t{flex:none;width:64px}.k-move,.k-attach{color:var(--acc);font-weight:600}.k-detach{color:var(--mut)}
 .k-bad{color:var(--bad);font-weight:600}.k-stale,.k-dup{color:var(--warn)}.k-root,.k-mesh{color:var(--ok)}
+#fall{position:fixed;inset:0;z-index:9;display:none;align-items:center;justify-content:center;padding:16px;
+background:rgba(127,0,0,.55);animation:pulse 1s ease-in-out infinite alternate}
+@keyframes pulse{from{background:rgba(127,0,0,.4)}to{background:rgba(185,28,28,.75)}}
+#fall .box{background:var(--card);color:var(--fg);border:4px solid var(--bad);border-radius:14px;padding:22px;
+max-width:520px;width:100%;text-align:center;box-shadow:0 10px 40px rgba(0,0,0,.4)}
+#fall .big{font-size:34px;font-weight:800;color:var(--bad);margin:0 0 6px}
+#fall .loc{font-size:26px;font-weight:700;margin:8px 0}
+#fall button{font-size:20px;padding:12px 22px;margin-top:14px;background:var(--bad);color:#fff;border:0;border-radius:10px}
+.k-fall{color:var(--bad);font-weight:800}
 button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;padding:4px 10px;cursor:pointer}
 </style></head><body><main>
 <div class="top"><h1>SafeNet walk test</h1>
 <div><span id="root" class="mut mono"></span> <button id="snd">🔕 sound off</button></div></div>
 <div id="banner" class="banner">Waiting for the root…</div>
+<div id="fall" role="alertdialog" aria-live="assertive"><div class="box">
+<div id="falltitle" class="big">⚠ FALL DETECTED</div><div id="fallwho" class="mut"></div><div id="fallloc" class="loc"></div>
+<div id="fallage" class="mut"></div><div id="fallmore" class="mut"></div>
+<button id="fallack">Acknowledge — I'm going</button></div></div>
+<h2>Falls</h2><div id="falls" class="card"></div>
 <h2>Wearables</h2><div id="wear" class="grid"></div>
 <h2>Anchors (mesh health)</h2><div id="anc" class="grid"></div>
 <h2>Messages at the root</h2><div class="card log" id="log"></div>
@@ -325,7 +361,26 @@ async function tick(){
  $('log').innerHTML=s.events.map(e=>`<div class="ev"><span class="t mut mono">${new Date(e.wall*1000).toLocaleTimeString()}</span>
   <span class="k-${e.kind}">${esc(e.text)}</span></div>`).join('')||'<span class="mut">Nothing yet.</span>';
  if(s.events.length&&s.events[0].kind==='move'&&s.events[0].wall>(window._lm||0)){window._lm=s.events[0].wall;beep(880)}
+ falls(s);
 }
+let showing=null;
+function falls(s){
+ const open=s.alerts.filter(x=>!x.acked),cur=open[open.length-1];
+ if(cur){const mac=(s.anchors.find(a=>a.id===cur.anchor)||{}).mac;
+  $('falltitle').textContent=cur.kind==='SOS'?'⚠ SOS BUTTON PRESSED':'⚠ FALL DETECTED';
+  $('fallwho').textContent=`Wearable ${cur.w} · ${cur.kind}`;
+  $('fallloc').textContent=label(cur.anchor,mac);
+  $('fallage').textContent=`${ago(cur.age)} ago`+(cur.rssi?` · ${cur.rssi} dBm at the anchor`:'');
+  $('fallmore').textContent=open.length>1?`+${open.length-1} more unacknowledged`:'';
+  $('fall').style.display='flex';showing=cur.n;
+  if(Math.floor(cur.age)%3===0)beep(988);
+ }else{$('fall').style.display='none';showing=null}
+ $('falls').innerHTML=s.alerts.length?s.alerts.slice().reverse().map(x=>{const mac=(s.anchors.find(a=>a.id===x.anchor)||{}).mac;
+  return`<div class="row"><span class="k-fall">${esc(x.kind)} · Wearable ${esc(x.w)} · ${esc(label(x.anchor,mac))}</span>
+  <span class="${x.acked?'mut':'k-fall'}">${new Date(x.wall*1000).toLocaleTimeString()} · ${x.acked?'acknowledged':'OPEN'}</span></div>`}).join('')
+  :'<span class="mut">No falls.</span>';
+}
+$('fallack').onclick=async()=>{if(showing===null)return;try{await fetch('ack/'+showing,{method:'POST'})}catch(e){}tick()};
 tick();setInterval(tick,700);
 </script></body></html>
 """
@@ -333,6 +388,19 @@ tick();setInterval(tick,700);
 
 def make_handler(state):
     class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            m = re.fullmatch(r"/ack/(\d+)", self.path)
+            if not m:
+                self.send_error(404)
+                return
+            with state.lock:
+                for x in state.alerts:
+                    if x["n"] == int(m[1]) and not x["acked"]:
+                        x["acked"] = time.time()
+                        state.event("root", f"Fall of Wearable {x['w']} acknowledged")
+            self.send_response(204)
+            self.end_headers()
+
         def do_GET(self):
             if self.path.startswith("/state"):
                 body = json.dumps(state.snapshot()).encode()
@@ -386,7 +454,7 @@ def main():
     log = open(log_path, "a")
 
     state = State(port)
-    threading.Thread(target=reader, args=(state, log), daemon=True).start()
+    threading.Thread(target=reader, args=(state, log, not args.port), daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", args.http), make_handler(state))
 
     print(f"Root console: {port}")
