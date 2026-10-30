@@ -163,6 +163,30 @@ class State:
                 w = self.wearables.setdefault(kv["w"], {"moves": 0})
                 w.update(state="detached", since=now)
                 self.event("detach", f"Wearable {kv['w']} left Anchor {kv['a']}  (cnt {kv['cnt']})")
+            elif kind == "LOC":
+                # Scan-only anchors: sn_locate on the root decides where the wearable is.
+                what = m["rest"].split()[0]
+                w = self.wearables.setdefault(kv["w"], {"moves": 0})
+                if what == "LOST":
+                    w.update(state="lost", since=now)
+                    self.event("detach", f"Wearable {kv['w']} lost (no anchor hears it; last Anchor {kv['from']})")
+                else:
+                    aid = int(kv["a"])
+                    self.anchor(kv["mac"])["id"] = aid
+                    if what == "MOVED":
+                        w["moves"] += 1
+                    w.update(anchor=aid, state="attached", rssi=int(kv["rssi"]), since=now)
+                    if what == "MOVED":
+                        self.event("move", f"Wearable {kv['w']} moved Anchor {kv['from']} → Anchor {aid}  ({kv['rssi']} dBm)")
+                    else:
+                        self.event("attach", f"Wearable {kv['w']} found at Anchor {aid}  ({kv['rssi']} dBm)")
+            elif kind == "SIGHT":
+                # Live RSSI per anchor; the location itself only changes on LOC.
+                w = self.wearables.setdefault(kv["w"], {"moves": 0})
+                heard = w.setdefault("heard", {})
+                heard[kv["a"]] = {"avg": int(kv["avg"]), "n": int(kv["n"]), "wall": now}
+                if w.get("anchor") == int(kv["a"]) and w.get("state") == "attached":
+                    w["rssi"] = int(kv["avg"])
             elif kind == "STALE":
                 self.event("stale", "Ignored late " + m["rest"])
             elif kind == "DUP":
@@ -197,8 +221,11 @@ class State:
                     for a in sorted(self.anchors.values(), key=lambda a: (a["id"] or 99, a["mac"]))
                 ],
                 "wearables": [
-                    dict(w, id=k, age=now - w["since"]) for k, w in sorted(self.wearables.items())
-                    if "since" in w
+                    dict(w, id=k, age=now - w["since"],
+                         heard=sorted(({"a": a, "avg": h["avg"], "n": h["n"], "age": now - h["wall"]}
+                                       for a, h in w.get("heard", {}).items() if now - h["wall"] < 5),
+                                      key=lambda h: -h["avg"]))
+                    for k, w in sorted(self.wearables.items()) if "since" in w
                 ],
                 "events": list(self.events)[:120],
                 "alerts": [dict(x, age=now - x["wall"]) for x in self.alerts[-20:]],
@@ -338,9 +365,10 @@ async function tick(){
  // wearables
  $('wear').innerHTML=s.wearables.length?s.wearables.map(w=>{const mac=(s.anchors.find(a=>a.id===w.anchor)||{}).mac;
   return`<div class="card"><div class="mut">Wearable ${esc(w.id)}</div>
-  <div class="where">${w.state==='attached'?esc(label(w.anchor,mac)):'not connected'}</div>
+  <div class="where">${w.state==='attached'?esc(label(w.anchor,mac)):w.state==='lost'?'not heard by any anchor':'not connected'}</div>
   <div class="row"><span>State</span><span class="pill ${w.state==='attached'?'ok':'warn'}">${w.state}</span></div>
   <div class="row"><span>RSSI at anchor</span><span>${w.rssi??'—'} dBm</span></div>
+  <div class="row"><span>Heard by</span><span>${w.heard&&w.heard.length?w.heard.map(h=>`A${esc(h.a)} ${h.avg} dBm`).join(', '):'—'}</span></div>
   <div class="row"><span>Since</span><span>${ago(w.age)}</span></div>
   <div class="row"><span>Moves</span><span>${w.moves}</span></div></div>`}).join(''):'<div class="card mut">No wearable seen yet. Power-cycle it near an anchor.</div>';
  // anchors (don't redraw while typing a room name)
