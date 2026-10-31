@@ -201,8 +201,17 @@ class State:
                                     "rssi": kv.get("rssi"), "wall": now, "acked": None})
                 w = self.wearables.setdefault(kv["w"], {"moves": 0})
                 w.setdefault("state", "attached")
-                w.update(anchor=aid, since=now)
-                self.event("bad", f"{kv.get('kind', 'FALL')}: Wearable {kv['w']} at Anchor {aid}")
+                w.setdefault("anchor", aid)
+                w["since"] = now
+                self.event("bad", f"{kv.get('kind', 'FALL')}: Wearable {kv['w']}, locating…")
+            elif kind == "ALERTAT":
+                # The root's verdict on where it happened; the first ALERT is only mesh timing.
+                aid = int(kv["a"])
+                self.anchor(kv["mac"])["id"] = aid
+                for x in self.alerts:
+                    if x["w"] == kv["w"] and x["seq"] == kv["seq"]:
+                        x.update(anchor=aid, rssi=kv["rssi"], located=True)
+                        self.event("bad", f"{x['kind']}: Wearable {kv['w']} at Anchor {aid}  ({kv['rssi']} dBm)")
             elif kind == "MSG":
                 self.event("msg", "Message " + m["rest"])
 
@@ -397,14 +406,14 @@ function falls(s){
  if(cur){const mac=(s.anchors.find(a=>a.id===cur.anchor)||{}).mac;
   $('falltitle').textContent=cur.kind==='SOS'?'⚠ SOS BUTTON PRESSED':'⚠ FALL DETECTED';
   $('fallwho').textContent=`Wearable ${cur.w} · ${cur.kind}`;
-  $('fallloc').textContent=label(cur.anchor,mac);
-  $('fallage').textContent=`${ago(cur.age)} ago`+(cur.rssi?` · ${cur.rssi} dBm at the anchor`:'');
+  $('fallloc').textContent=cur.located?label(cur.anchor,mac):'Locating…';
+  $('fallage').textContent=`${ago(cur.age)} ago`+(cur.located&&cur.rssi?` · ${cur.rssi} dBm at the anchor`:'');
   $('fallmore').textContent=open.length>1?`+${open.length-1} more unacknowledged`:'';
   $('fall').style.display='flex';showing=cur.n;
   if(Math.floor(cur.age)%3===0)beep(988);
  }else{$('fall').style.display='none';showing=null}
  $('falls').innerHTML=s.alerts.length?s.alerts.slice().reverse().map(x=>{const mac=(s.anchors.find(a=>a.id===x.anchor)||{}).mac;
-  return`<div class="row"><span class="k-fall">${esc(x.kind)} · Wearable ${esc(x.w)} · ${esc(label(x.anchor,mac))}</span>
+  return`<div class="row"><span class="k-fall">${esc(x.kind)} · Wearable ${esc(x.w)} · ${x.located?esc(label(x.anchor,mac)):'locating…'}</span>
   <span class="${x.acked?'mut':'k-fall'}">${new Date(x.wall*1000).toLocaleTimeString()} · ${x.acked?'acknowledged':'OPEN'}</span></div>`}).join('')
   :'<span class="mut">No falls.</span>';
 }
