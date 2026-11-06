@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stand-in for the Raspberry Pi end of a SafeNet voice call, on a PC.
 
-Talks to the root ESP32's UART1 (GPIO25 TX / GPIO26 RX, 1 Mbaud, sn_link
+Talks to the root ESP32's UART1 (GPIO25 TX / GPIO26 RX, 921600 baud, sn_link
 framing) through a USB-serial adapter. When the root reports a call LIVE, it
 plays the wearable's audio on this PC's speaker and sends this PC's mic back.
 
@@ -180,12 +180,12 @@ class Crypto:
 
 # ---- Serial ------------------------------------------------------------------
 
-def open_serial(path):
+def open_serial(path, baud):
     fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
     attrs = termios.tcgetattr(fd)
     attrs[0] = attrs[1] = attrs[3] = 0
     attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
-    attrs[4] = attrs[5] = termios.B1000000
+    attrs[4] = attrs[5] = getattr(termios, "B%d" % baud)
     attrs[6][termios.VMIN], attrs[6][termios.VTIME] = 1, 0
     termios.tcsetattr(fd, termios.TCSANOW, attrs)
     termios.tcflush(fd, termios.TCIOFLUSH)
@@ -194,7 +194,7 @@ def open_serial(path):
 
 class Call:
     def __init__(self, args):
-        self.fd = open_serial(args.port)
+        self.fd = open_serial(args.port, args.baud)
         self.lc3 = Lc3(args.lc3)
         self.crypto = Crypto(args.key)
         self.stream_id, self.wearable_id = None, None
@@ -330,6 +330,7 @@ class Call:
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--port", default="/dev/ttyUSB2", help="USB-serial adapter on the root's UART1")
+    ap.add_argument("--baud", type=int, default=921600, help="must match CONFIG_SN_PI_UART_BAUD")
     ap.add_argument("--lc3", required=True, help="path to liblc3.so")
     ap.add_argument("--key", default=DEV_KEY, help="AES-128 voice key, 32 hex digits")
     ap.add_argument("--tone", action="store_true",
