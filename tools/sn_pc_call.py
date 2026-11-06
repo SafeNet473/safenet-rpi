@@ -36,11 +36,13 @@ from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
 PROTO_VER = 1
 ID_ROOT = 0
-T_VOICE_DATA, T_VOICE_UP, T_CALL_EVENT = 9, 12, 13
+T_VOICE_DATA, T_VOICE_CLOSE, T_VOICE_UP, T_CALL_EVENT = 9, 10, 12, 13
+R_ROOT_CLOSED = 1                    # enum sn_voice_reason
 PH_NAMES = {1: "GRACE", 2: "LIVE", 3: "REPAIRING", 4: "ENDED", 5: "CANCELLED", 6: "NO_CALL"}
 HDR = struct.Struct("<BBBBHB")       # ver src dest type seq len
 VDATA = struct.Struct("<BBBH")       # stream_id n_frames frame_len first_frame
 EVENT = struct.Struct("<BBBBBB")     # stream wearable anchor kind phase reason
+CLOSE = struct.Struct("<BB")         # stream_id reason (sn_voice_close_t)
 
 FRAME_US, RATE, PCM_N = 10000, 16000, 160
 LC3_BYTES, FRAME_BYTES = 40, 50      # LC3 + session 4, counter 2, tag 4
@@ -199,6 +201,9 @@ class Call:
         self.crypto = Crypto(args.key)
         self.stream_id, self.wearable_id = None, None
         self.live = False
+        self.hangup_after = args.hangup_after
+        self.live_since = None   # monotonic time the current call first went LIVE
+        self.hung_up = False
         self.lock = threading.Lock()
         self.seq = 0
         self.next_up = None
@@ -230,10 +235,14 @@ class Call:
                   f"anchor {anchor}", flush=True)
             with self.lock:
                 if phase == 2:
+                    if stream != self.stream_id or self.live_since is None:
+                        # A new call. LIVE again after REPAIRING keeps its start time.
+                        self.live_since, self.hung_up = time.monotonic(), False
                     self.stream_id, self.wearable_id, self.live = stream, wearable, True
                     self.next_up = None
                 elif phase in (4, 5, 6):
                     self.live = False
+                    self.live_since = None
         elif typ == T_VOICE_UP and ln >= VDATA.size:
             stream, n, flen, first = VDATA.unpack_from(payload)
             if flen != FRAME_BYTES or len(payload) != VDATA.size + n * flen:
@@ -319,12 +328,28 @@ class Call:
         threading.Thread(target=self.rx_loop, daemon=True).start()
         threading.Thread(target=self.mic_loop, daemon=True).start()
         print("waiting for a call (press red on the wearable)...", flush=True)
+        tick = 0
         while True:
-            time.sleep(5)
+            time.sleep(1)
+            tick += 1
+            self.maybe_hang_up()
+            if tick % 5:
+                continue
             s = self.stats
             if self.live:
                 print(f"live: from wearable {s['up']} frames ({s['bad']} undecryptable, "
                       f"{s['plc']} concealed), to wearable {s['down']}", flush=True)
+
+
+    def maybe_hang_up(self):
+        """--hangup-after: end the call from this side, as the Pi would, with VOICE_CLOSE."""
+        with self.lock:
+            if (self.hangup_after is None or self.live_since is None or self.hung_up
+                    or time.monotonic() - self.live_since < self.hangup_after):
+                return
+            self.hung_up, stream, wearable = True, self.stream_id, self.wearable_id
+        print(f"hanging up stream {stream} after {self.hangup_after:g} s", flush=True)
+        self.send(T_VOICE_CLOSE, wearable, CLOSE.pack(stream, R_ROOT_CLOSED))
 
 
 def main():
@@ -338,6 +363,8 @@ def main():
     ap.add_argument("--mic-gain", type=float, default=0, help="PC mic gain, dB")
     ap.add_argument("--level", type=float, default=-24, help="tone level, dBFS")
     ap.add_argument("--latency-ms", type=int, default=40, help="pacat/parec buffer")
+    ap.add_argument("--hangup-after", type=float, metavar="S",
+                    help="end each call S seconds after it first goes LIVE")
     args = ap.parse_args()
     try:
         Call(args).run()
