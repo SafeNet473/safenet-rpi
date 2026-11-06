@@ -52,8 +52,9 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def open_serial(path, baud=termios.B115200):
-    """Open a tty in raw mode (what pyserial would do for us)."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOCTTY)
+    """Open a tty in raw mode (what pyserial would do for us). Read-write: the
+    Call / End call buttons type "call <id>" / "end <id>" on the root console."""
+    fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
     attrs = termios.tcgetattr(fd)
     attrs[0] = 0
     attrs[1] = 0
@@ -76,6 +77,18 @@ class State:
         self.wearables = {}  # id -> dict
         self.alerts = []     # falls, newest last; ack is shared by every viewer
         self.events = collections.deque(maxlen=300)
+        self.fd = None       # the root console, while open
+
+    def command(self, line):
+        """Type one line on the root console. False if the root isn't connected."""
+        fd = self.fd
+        if fd is None:
+            return False
+        try:
+            os.write(fd, (line + "\n").encode())
+            return True
+        except OSError:
+            return False
 
     def anchor(self, mac):
         a = self.anchors.get(mac)
@@ -218,6 +231,23 @@ class State:
                         self.event("bad", f"{x['kind']}: Wearable {kv['w']} at Anchor {aid}  ({kv['rssi']} dBm)")
             elif kind == "MSG":
                 self.event("msg", "Message " + m["rest"])
+            elif kind == "CALL" and "w" in kv:
+                # Phase changes of a voice call (sn_calls_root.c).
+                phase = m["rest"].split()[0]
+                w = self.wearables.setdefault(kv["w"], {"moves": 0})
+                w["call"] = {"phase": phase, "anchor": int(kv.get("a", 0)), "stream": kv.get("stream"),
+                             "kind": kv.get("kind"), "wall": now, "stat": {}}
+                where = f" at Anchor {kv['a']}" if kv.get("a", "0") != "0" else ""
+                self.event("bad" if phase in ("REPAIRING", "NO_CALL") else "call",
+                           f"Call {phase}: Wearable {kv['w']}{where}"
+                           + (f" (reason {kv['reason']})" if kv.get("reason", "0") != "0" else ""))
+            elif kind == "CALLSTAT" and "w" in kv:
+                c = self.wearables.get(kv["w"], {}).get("call")
+                if c and c.get("stream") == kv.get("stream"):
+                    c["stat"] = {k: int(kv[k]) for k in ("audio", "pi_rx", "pi_gaps", "wear_rx", "wear_miss")
+                                 if k in kv}
+            elif kind == "REMOTE":
+                self.event("call", "Root: " + m["rest"])
 
     def snapshot(self):
         now = time.time()
@@ -256,6 +286,7 @@ def reader(state, log, auto_port):
             with open_serial(state.port) as f:
                 with state.lock:
                     state.serial_ok = True
+                    state.fd = f.fileno()
                     state.event("root", f"Reading root console on {state.port}")
                 buf = b""
                 while True:
@@ -276,6 +307,7 @@ def reader(state, log, auto_port):
                     log.flush()
         except OSError as e:
             with state.lock:
+                state.fd = None
                 if state.serial_ok:
                     state.event("bad", f"Root serial lost: {e}")
                 state.serial_ok = False
@@ -322,6 +354,8 @@ max-width:520px;width:100%;text-align:center;box-shadow:0 10px 40px rgba(0,0,0,.
 #fall .loc{font-size:26px;font-weight:700;margin:8px 0}
 #fall button{font-size:20px;padding:12px 22px;margin-top:14px;background:var(--bad);color:#fff;border:0;border-radius:10px}
 .k-fall{color:var(--bad);font-weight:800}
+.k-call{color:var(--acc);font-weight:600}
+.calls{display:flex;gap:8px;margin-top:8px}.calls button{flex:1;padding:8px}
 button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;padding:4px 10px;cursor:pointer}
 </style></head><body><main>
 <div class="top"><h1>SafeNet walk test</h1>
@@ -383,7 +417,8 @@ async function tick(){
   <div class="row"><span>RSSI at anchor</span><span>${w.rssi??'—'} dBm</span></div>
   <div class="row"><span>Heard by</span><span>${w.heard&&w.heard.length?w.heard.map(h=>`A${esc(h.a)} ${h.avg} dBm`).join(', '):'—'}</span></div>
   <div class="row"><span>Since</span><span>${ago(w.age)}</span></div>
-  <div class="row"><span>Moves</span><span>${w.moves}</span></div></div>`}).join(''):'<div class="card mut">No wearable seen yet. Power-cycle it near an anchor.</div>';
+  <div class="row"><span>Moves</span><span>${w.moves}</span></div>${callRow(w)}
+  <div class="calls"><button data-call="${esc(w.id)}">📞 Call</button><button data-end="${esc(w.id)}">End call</button></div></div>`}).join(''):'<div class="card mut">No wearable seen yet. Power-cycle it near an anchor.</div>';
  // anchors (don't redraw while typing a room name)
  if(!editing){$('anc').innerHTML=hs.map(([a,[c,t]])=>`<div class="card anc ${c}">
   <h3><span>${a.id?'Anchor '+a.id:'Anchor ?'}</span><span class="pill ${c}">${t}</span></h3>
@@ -404,6 +439,14 @@ async function tick(){
  if(s.events.length&&s.events[0].kind==='move'&&s.events[0].wall>(window._lm||0)){window._lm=s.events[0].wall;beep(880)}
  falls(s);
 }
+// Test only: the root calls a wearable built with CONFIG_SN_REMOTE_CALL (no alert needed).
+function callRow(w){const c=w.call;if(!c)return'';const st=c.stat||{};
+ const done=['ENDED','CANCELLED','NO_CALL'].includes(c.phase);
+ return`<div class="row"><span>Call</span><span class="pill ${c.phase==='LIVE'?'ok':done?'':'warn'}">${esc(c.phase)}${c.anchor?' · A'+c.anchor:''}</span></div>`+
+  (done||st.audio===undefined?'':`<div class="row"><span>Audio up / to PC gaps</span><span>${st.audio} / ${st.pi_gaps}</span></div>`)}
+$('wear').onclick=async e=>{const b=e.target.closest('button');if(!b)return;
+ const path=b.dataset.call?'call/'+b.dataset.call:b.dataset.end?'end/'+b.dataset.end:null;if(!path)return;
+ b.disabled=true;try{const r=await fetch(path,{method:'POST'});if(!r.ok)alert('Root not connected')}catch(e){}tick()};
 let showing=null;
 function falls(s){
  const open=s.alerts.filter(x=>!x.acked),cur=open[open.length-1];
@@ -430,6 +473,15 @@ tick();setInterval(tick,700);
 def make_handler(state):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
+            m = re.fullmatch(r"/(call|end)/(\d+)", self.path)
+            if m:
+                ok = state.command(f"{m[1]} {m[2]}")
+                with state.lock:
+                    state.event("call", f"{'Calling' if m[1] == 'call' else 'Ending the call with'} Wearable {m[2]}"
+                                if ok else "Root not connected: command not sent")
+                self.send_response(204 if ok else 503)
+                self.end_headers()
+                return
             m = re.fullmatch(r"/ack/(\d+)", self.path)
             if not m:
                 self.send_error(404)
