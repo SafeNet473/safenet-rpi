@@ -22,8 +22,9 @@ can say "near Anchor 2 (kitchen)". Wearable names are added there by hand:
     {"rooms": {"00:70:07:ad:7a:20": "kitchen"}, "wearables": {"64": "Grandma"}}
 
 Worn: wearables with the touch sensor report worn=0/1 on every SIGHT. A
-wearable off the skin for --not-worn-s seconds ($SN_NOT_WORN_S, default 30)
-gets a "Not worn" flag on its card. Information only: no push, no call.
+card shows "worn" (green) or "not worn · m:ss" since it came off: yellow, red
+after --not-worn-s seconds ($SN_NOT_WORN_S, default 30), when the log also
+gets a line. Information only: no push, no call.
 
 Everything the root prints is also saved to logs/raw/walk_<date>.log with
 the PC's wall-clock time, for the write-up.
@@ -485,6 +486,13 @@ function health(a){
  return['ok','healthy'];}
 function meter(r){if(r===null)return'';const p=Math.max(0,Math.min(100,(r+95)/50*100));
  const c=r>=-70?'var(--ok)':r>=-80?'var(--warn)':'var(--bad)';return`<div class="meter"><i style="width:${p}%;background:${c}"></i></div>`}
+function mmss(s){s=Math.max(0,Math.floor(s));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')}
+// Touch sensor: green "worn", or "not worn" with a timer since it came off
+// (yellow, red after not_worn_s). Nothing for wearables without the sensor.
+function wornRow(w,limit){if(w.worn===undefined||w.worn===null)return'';
+ if(!w.worn_fresh)return`<div class="row"><span>Worn</span><span class="mut">—</span></div>`;
+ if(w.worn)return`<div class="row"><span>Worn</span><span class="pill ok">worn</span></div>`;
+ return`<div class="row"><span>Worn</span><span class="pill ${w.worn_for>=limit?'bad':'warn'}">not worn · ${mmss(w.worn_for)}</span></div>`}
 function ago(s){return s===null||s===undefined?'—':s<60?s.toFixed(0)+' s':(s/60).toFixed(1)+' min'}
 let editing=false;
 async function tick(){
@@ -505,8 +513,8 @@ async function tick(){
  $('wear').innerHTML=s.wearables.length?s.wearables.map(w=>{const mac=(s.anchors.find(a=>a.id===w.anchor)||{}).mac;
   return`<div class="card"><div class="mut">${esc(wlabel(w.id))}</div>
   <div class="where">${w.state==='attached'?esc(label(w.anchor,mac)):w.state==='lost'?'not heard by any anchor':'not connected'}</div>
-  ${w.worn===false&&w.worn_fresh&&w.worn_for>=s.not_worn_s?`<div class="pill warn" style="margin-bottom:6px">Not worn · ${ago(w.worn_for)}</div>`:''}
   <div class="row"><span>State</span><span class="pill ${w.state==='attached'?'ok':'warn'}">${w.state}</span></div>
+  ${wornRow(w,s.not_worn_s)}
   <div class="row"><span>RSSI at anchor</span><span>${w.rssi??'—'} dBm</span></div>
   <div class="row"><span>Heard by</span><span>${w.heard&&w.heard.length?w.heard.map(h=>`A${esc(h.a)} ${h.avg} dBm`).join(', '):'—'}</span></div>
   <div class="row"><span>Since</span><span>${ago(w.age)}</span></div>
