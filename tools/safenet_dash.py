@@ -185,6 +185,10 @@ class State:
                 w = self.wearables.setdefault(kv["w"], {"moves": 0})
                 heard = w.setdefault("heard", {})
                 heard[kv["a"]] = {"avg": int(kv["avg"]), "n": int(kv["n"]), "wall": now}
+                if "state" not in w:
+                    # Located before this dashboard started: no LOC line will come
+                    # until it moves, so place it where it is heard for now.
+                    w.update(anchor=int(kv["a"]), state="attached", rssi=int(kv["avg"]), since=now)
                 if w.get("anchor") == int(kv["a"]) and w.get("state") == "attached":
                     w["rssi"] = int(kv["avg"])
             elif kind == "STALE":
