@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Fall / SOS alert delivery for the SafeNet dashboard: ntfy push + Twilio call.
+
+Standard library only: Twilio's REST API is called with urllib, so the Pi needs
+no pip installs. safenet_dash.py hands every new alert to Alerter.submit();
+each alert gets its own thread that:
+
+  1. waits up to SN_LOCATE_WAIT_S for the root's ALERTAT, so the call can say
+     where it happened (it calls anyway when the wait runs out);
+  2. sends one ntfy push;
+  3. calls every TWILIO_TO number, and calls again every SN_CALL_REPEAT_S
+     until someone presses "Acknowledge" on the dashboard, at most
+     SN_CALL_MAX rounds.
+
+Twilio can't reach the Pi, so a call can't be acknowledged by pressing a key:
+the dashboard button is the acknowledgement. Every step lands in the
+dashboard's message log ("call" lines), including each call's final status.
+
+Configuration (environment; /etc/safenet/safenet.env under systemd):
+  TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN
+  TWILIO_FROM          your Twilio number, E.164 (+1734...)
+  TWILIO_TO            number(s) to call, comma-separated
+  NTFY_TOPIC           ntfy topic for pushes (empty = no push)
+  NTFY_SERVER          default https://ntfy.sh
+  SN_DASH_URL          dashboard link put on the push, e.g. http://safenet-pi.local:8080/
+  SN_LOCATE_WAIT_S     default 4
+  SN_CALL_REPEAT_S     default 120 (0 = call once)
+  SN_CALL_MAX          default 3 rounds per alert
+  SN_CALL_HOUR_CAP     default 20 calls per hour in total (a runaway guard)
+  SN_CALL_VOICE        default alice (same as call_me.py)
+  SN_SILENT_PUSH_S     push when the root has been silent this long (default 120, 0 = off)
+
+Missing Twilio settings = dry run: the log says who would have been called.
+
+Test the whole path without a fall (real push and real call):
+    python3 tools/sn_alert.py --test
+"""
+
+import base64
+import collections
+import json
+import os
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from xml.sax.saxutils import escape
+
+FINAL_STATUS = {"completed", "busy", "no-answer", "failed", "canceled"}
+
+
+def _num(env, name, default, kind=float):
+    try:
+        return kind(env.get(name, default))
+    except ValueError:
+        print(f"sn_alert: bad {name}={env.get(name)!r}, using {default}", file=sys.stderr)
+        return kind(default)
+
+
+def mask(number):
+    """+17345551234 -> …1234: phone numbers stay out of logs and the page."""
+    return "…" + number[-4:] if len(number) > 4 else number
+
+
+class Config:
+    def __init__(self, env=os.environ):
+        self.sid = env.get("TWILIO_ACCOUNT_SID", "").strip()
+        self.token = env.get("TWILIO_AUTH_TOKEN", "").strip()
+        self.from_ = env.get("TWILIO_FROM", "").strip()
+        self.to = [n.strip() for n in env.get("TWILIO_TO", "").split(",") if n.strip()]
+        self.api = env.get("SN_TWILIO_API", "https://api.twilio.com").rstrip("/")  # tests only
+        self.voice = env.get("SN_CALL_VOICE", "alice")
+        self.ntfy_topic = env.get("NTFY_TOPIC", "").strip()
+        self.ntfy_server = env.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
+        self.dash_url = env.get("SN_DASH_URL", "").strip()
+        self.locate_wait = _num(env, "SN_LOCATE_WAIT_S", 4)
+        self.repeat_s = _num(env, "SN_CALL_REPEAT_S", 120)
+        self.max_calls = _num(env, "SN_CALL_MAX", 3, int)
+        self.hour_cap = _num(env, "SN_CALL_HOUR_CAP", 20, int)
+        self.silent_s = _num(env, "SN_SILENT_PUSH_S", 120)
+
+    @property
+    def twilio_ok(self):
+        return bool(self.sid and self.token and self.from_ and self.to)
+
+    def summary(self):
+        calls = (f"calls {len(self.to)} number{'s' if len(self.to) != 1 else ''} "
+                 f"({', '.join(mask(n) for n in self.to)})") if self.twilio_ok else "calls OFF (dry run)"
+        push = f"push to ntfy/{self.ntfy_topic}" if self.ntfy_topic else "push OFF"
+        return f"{calls} · {push}"
+
+
+# ---- Twilio and ntfy, plain HTTP ---------------------------------------------
+
+def twilio(cfg, path, form=None):
+    """POST form (or GET without) to the Twilio account API; returns the JSON."""
+    url = f"{cfg.api}/2010-04-01/Accounts/{cfg.sid}/{path}"
+    data = urllib.parse.urlencode(form).encode() if form is not None else None
+    req = urllib.request.Request(url, data=data)
+    auth = base64.b64encode(f"{cfg.sid}:{cfg.token}".encode()).decode()
+    req.add_header("Authorization", "Basic " + auth)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")
+        try:
+            body = json.loads(body).get("message", body)
+        except ValueError:
+            pass
+        raise RuntimeError(f"Twilio HTTP {e.code}: {body}") from None
+
+
+def place_call(cfg, to, text):
+    """Says text three times. Returns the call SID."""
+    say = f'<Say voice="{escape(cfg.voice)}">{escape(text)}</Say>'
+    twiml = f'<Response>{say}<Pause length="1"/>{say}<Pause length="1"/>{say}</Response>'
+    return twilio(cfg, "Calls.json", {"To": to, "From": cfg.from_, "Twiml": twiml})["sid"]
+
+
+def call_status(cfg, sid):
+    return twilio(cfg, f"Calls/{sid}.json")["status"]
+
+
+def push(cfg, title, message, urgent=True):
+    headers = {"Title": title, "Priority": "urgent" if urgent else "default",
+               "Tags": "rotating_light" if urgent else "warning"}
+    if cfg.dash_url:
+        headers["Click"] = cfg.dash_url
+    req = urllib.request.Request(f"{cfg.ntfy_server}/{cfg.ntfy_topic}",
+                                 data=message.encode("utf-8"), headers=headers)
+    with urllib.request.urlopen(req, timeout=10):
+        pass
+
+
+# ---- Alerter -----------------------------------------------------------------
+
+def alert_text(a):
+    """What the phone call says. a: Alerter view of the alert."""
+    who = a["who"]
+    if a["kind"] == "SOS":
+        what = f"{who} pressed the S O S button"
+    elif a["kind"] == "TEST":
+        what = f"This is a test alert for {who}"
+    else:
+        what = f"A possible fall was detected for {who}"
+    if a["place"]:
+        where = f", near {a['place']}" if a["located"] else f", probably near {a['place']}"
+    else:
+        where = ", location unknown"
+    return (f"SafeNet alert. {what}{where}. Please check on them now, "
+            f"then press acknowledge on the SafeNet dashboard.")
+
+
+class Alerter:
+    """log(kind, text) adds a line to the dashboard's message log (thread-safe).
+    get(n) returns a fresh copy of alert n: kind, who, place, located, acked."""
+
+    def __init__(self, cfg, log, get):
+        self.cfg, self.log, self.get = cfg, log, get
+        self.lock = threading.Lock()
+        self.call_times = collections.deque()
+
+    def submit(self, n):
+        """New alert n. Returns at once (safe while holding the dashboard lock)."""
+        threading.Thread(target=self._run, args=(n,), daemon=True, name=f"alert{n}").start()
+
+    def _run(self, n):
+        try:
+            self._alert(n)
+        except Exception as e:  # never let one alert's bug go unnoticed
+            self.log("bad", f"Alert #{n}: notifier crashed: {e!r}")
+
+    def _alert(self, n):
+        cfg = self.cfg
+        deadline = time.monotonic() + cfg.locate_wait
+        a = self.get(n)
+        while not (a["located"] or a["acked"]) and time.monotonic() < deadline:
+            time.sleep(0.2)
+            a = self.get(n)
+        if a["acked"]:
+            self.log("call", f"Alert #{n} acknowledged before any call")
+            return
+
+        text = alert_text(a)
+        if cfg.ntfy_topic:
+            title = "SafeNet: SOS" if a["kind"] == "SOS" else "SafeNet: possible fall"
+            try:
+                push(cfg, title, text)
+                self.log("call", f"Alert #{n}: push sent")
+            except Exception as e:
+                self.log("bad", f"Alert #{n}: push failed: {e}")
+
+        for rnd in range(1, max(cfg.max_calls, 1) + 1):
+            a = self.get(n)
+            if a["acked"]:
+                self.log("call", f"Alert #{n} acknowledged: calls stopped")
+                return
+            text = alert_text(a)  # the location may have arrived since
+            if rnd > 1:
+                text = f"Reminder, nobody has acknowledged yet. {text}"
+            self._call_round(n, rnd, text)
+            if cfg.repeat_s <= 0 or rnd == cfg.max_calls:
+                break
+            end = time.monotonic() + cfg.repeat_s
+            while time.monotonic() < end and not self.get(n)["acked"]:
+                time.sleep(1)
+        if not self.get(n)["acked"] and cfg.repeat_s > 0:
+            self.log("bad", f"Alert #{n}: still not acknowledged after {cfg.max_calls} call rounds")
+
+    def _call_round(self, n, rnd, text):
+        cfg = self.cfg
+        if not cfg.twilio_ok:
+            self.log("call", f"Alert #{n}: Twilio not configured, would call: {text}")
+            return
+        for to in cfg.to:
+            if not self._allow_call():
+                self.log("bad", f"Alert #{n}: {cfg.hour_cap} calls in the last hour, not calling {mask(to)}")
+                continue
+            try:
+                sid = place_call(cfg, to, text)
+            except Exception as e:
+                self.log("bad", f"Alert #{n}: call to {mask(to)} failed: {e}")
+                continue
+            self.log("call", f"Alert #{n}: calling {mask(to)} (round {rnd})")
+            threading.Thread(target=self._watch_call, args=(n, to, sid), daemon=True).start()
+
+    def _allow_call(self):
+        now = time.monotonic()
+        with self.lock:
+            while self.call_times and now - self.call_times[0] > 3600:
+                self.call_times.popleft()
+            if len(self.call_times) >= self.cfg.hour_cap:
+                return False
+            self.call_times.append(now)
+            return True
+
+    def _watch_call(self, n, to, sid):
+        """Report how the call ended: completed (picked up) / no-answer / busy / failed."""
+        status = "unknown"
+        for _ in range(36):  # 3 min
+            time.sleep(5)
+            try:
+                status = call_status(self.cfg, sid)
+            except Exception as e:
+                status = f"status unavailable ({e})"
+                continue
+            if status in FINAL_STATUS:
+                break
+        kind = "call" if status == "completed" else "bad"
+        self.log(kind, f"Alert #{n}: call to {mask(to)} {status}")
+
+    # ---- Root silent: the alert path itself is down ---------------------
+
+    def watch_root(self, line_age):
+        """line_age() -> seconds since the root's last line, or None if never.
+        Pushes once when it goes silent and once when it comes back."""
+        if not self.cfg.ntfy_topic or self.cfg.silent_s <= 0:
+            return
+        threading.Thread(target=self._watch_root, args=(line_age,), daemon=True).start()
+
+    def _watch_root(self, line_age):
+        started, silent = time.monotonic(), False
+        while True:
+            time.sleep(5)
+            age = line_age()
+            if age is None:
+                age = time.monotonic() - started
+            if not silent and age > self.cfg.silent_s:
+                silent = True
+                self._push_quiet("SafeNet: root silent",
+                                 f"No data from the root ESP for {age:.0f} s: "
+                                 "falls are NOT being reported. Check the root and its USB cable.")
+            elif silent and age < 10:
+                silent = False
+                self._push_quiet("SafeNet: root back", "The root ESP is reporting again.")
+
+    def _push_quiet(self, title, text):
+        try:
+            push(self.cfg, title, text, urgent=False)
+            self.log("call", f"Push: {title}")
+        except Exception as e:
+            self.log("bad", f"Push '{title}' failed: {e}")
+
+
+def main():
+    if "--test" not in sys.argv:
+        sys.exit(__doc__)
+    cfg = Config()
+    print("sn_alert:", cfg.summary())
+    acked = {"v": False}
+
+    def log(kind, text):
+        print(f"{time.strftime('%H:%M:%S')} [{kind}] {text}")
+
+    def get(n):
+        return {"kind": "TEST", "who": "the test wearable", "place": "the test anchor",
+                "located": True, "acked": acked["v"]}
+
+    cfg.repeat_s = 0  # one round
+    a = Alerter(cfg, log, get)
+    t = threading.Thread(target=a._alert, args=(0,))
+    t.start()
+    t.join()
+    if cfg.twilio_ok:
+        print("waiting for the call status (Ctrl-C to skip)…")
+        try:
+            time.sleep(60)
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

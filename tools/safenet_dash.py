@@ -11,6 +11,20 @@ Standard library only. Usage:
     python3 tools/safenet_dash.py -p /dev/ttyUSB3  # explicit root port
     python3 tools/safenet_dash.py --http 8080
 
+On the Raspberry Pi it runs as a systemd service (deploy/safenet-dash.service,
+setup in deploy/README.md), with the root port in SN_PORT. Each new fall or
+SOS is also pushed (ntfy) and phoned out (Twilio) until someone presses
+Acknowledge on the page: see sn_alert.py for the settings.
+
+Room names typed under the anchors are kept on the server in
+safenet_names.json (repo root), so every phone sees the same ones and the call
+can say "near Anchor 2 (kitchen)". Wearable names are added there by hand:
+    {"rooms": {"00:70:07:ad:7a:20": "kitchen"}, "wearables": {"64": "Grandma"}}
+
+Worn: wearables with the touch sensor report worn=0/1 on every SIGHT. A
+wearable off the skin for --not-worn-s seconds ($SN_NOT_WORN_S, default 30)
+gets a "Not worn" flag on its card. Information only: no push, no call.
+
 Everything the root prints is also saved to logs/raw/walk_<date>.log with
 the PC's wall-clock time, for the write-up.
 
@@ -28,14 +42,19 @@ import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import termios
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import sn_alert
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(HERE, "..", "logs", "raw")
+NAMES_PATH = os.path.join(HERE, "..", "safenet_names.json")
+MAC_RE = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
 
 # Anchor ESPs from the board inventory; HELLO/ATTACH lines override this.
 KNOWN = {
@@ -51,21 +70,53 @@ LEAVE_RE = re.compile(r"station: (?P<mac>[0-9a-f:]{17}) leave.*reason = (?P<reas
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
-def open_serial(path, baud=termios.B115200):
-    """Open a tty in raw mode (what pyserial would do for us)."""
+STTY_RAW = ["raw", "-echo", "-hupcl", "-crtscts", "clocal", "cread", "cs8", "-cstopb",
+            "-parenb", "min", "1", "time", "0"]
+
+
+def open_serial(path, baud=115200):
+    """Open a tty in raw mode at baud. Configured with stty while our fd holds
+    it open: on the Pi 5 (2026-11-04) setting it through Python's termios left
+    the CP2102 at the wrong speed, and the root's lines arrived as garbage
+    with no newlines, so the dashboard saw nothing."""
     fd = os.open(path, os.O_RDONLY | os.O_NOCTTY)
-    attrs = termios.tcgetattr(fd)
-    attrs[0] = 0
-    attrs[1] = 0
-    attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
-    attrs[3] = 0
-    attrs[4] = attrs[5] = baud
-    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    try:
+        try:
+            r = subprocess.run(["stty", "-F", path, str(baud)] + STTY_RAW,
+                               capture_output=True, text=True, timeout=5)
+        except subprocess.TimeoutExpired:
+            raise OSError(f"stty {path}: timed out") from None
+        if r.returncode != 0:
+            raise OSError(f"stty {path}: {r.stderr.strip()}")
+        termios.tcflush(fd, termios.TCIFLUSH)  # drop anything read at the old speed
+    except BaseException:
+        os.close(fd)
+        raise
     return os.fdopen(fd, "rb", buffering=0)
 
 
+def load_names(path):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        d = {}
+    except (OSError, ValueError) as e:
+        print(f"ignoring {path}: {e}", file=sys.stderr)
+        d = {}
+    return {"rooms": {k.lower(): str(v) for k, v in d.get("rooms", {}).items()},
+            "wearables": {str(k): str(v) for k, v in d.get("wearables", {}).items()}}
+
+
+def save_names(path, names):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(names, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)  # a power cut never leaves half a file
+
+
 class State:
-    def __init__(self, port):
+    def __init__(self, port, names_path=NAMES_PATH, not_worn_s=30.0):
         self.lock = threading.Lock()
         self.port = port
         self.serial_ok = False
@@ -76,6 +127,40 @@ class State:
         self.wearables = {}  # id -> dict
         self.alerts = []     # falls, newest last; ack is shared by every viewer
         self.events = collections.deque(maxlen=300)
+        self.names_path = names_path
+        self.not_worn_s = not_worn_s
+        self.names = load_names(names_path)
+        self.on_alert = None  # called with the alert's n, under self.lock: must not block
+        self.notify = ""      # sn_alert.Config.summary(), shown on the page
+
+    def log(self, kind, text):
+        """event() for other threads (the alerter)."""
+        with self.lock:
+            self.event(kind, text)
+
+    def set_room(self, mac, room):
+        with self.lock:
+            if room:
+                self.names["rooms"][mac] = room
+            else:
+                self.names["rooms"].pop(mac, None)
+            save_names(self.names_path, self.names)
+
+    def place(self, aid):
+        """'Anchor 2 (kitchen)' for the anchor with ID aid."""
+        if aid is None:
+            return ""
+        mac = next((m for m, a in self.anchors.items() if a["id"] == aid), None)
+        room = self.names["rooms"].get(mac) if mac else None
+        return f"Anchor {aid} ({room})" if room else f"Anchor {aid}"
+
+    def alert_view(self, n):
+        """What sn_alert.Alerter needs to know about alert n, right now."""
+        with self.lock:
+            x = self.alerts[n - 1]
+            return {"kind": x["kind"], "located": bool(x.get("located")),
+                    "acked": bool(x["acked"]), "place": self.place(x["anchor"]),
+                    "who": self.names["wearables"].get(x["w"], f"wearable {x['w']}")}
 
     def anchor(self, mac):
         a = self.anchors.get(mac)
@@ -187,6 +272,19 @@ class State:
                 heard[kv["a"]] = {"avg": int(kv["avg"]), "n": int(kv["n"]), "wall": now}
                 if w.get("anchor") == int(kv["a"]) and w.get("state") == "attached":
                     w["rssi"] = int(kv["avg"])
+                if "worn" in kv:  # absent: anchor or wearable firmware without the touch flag
+                    self.worn(kv["w"], w, kv["worn"] == "1", now)
+            elif kind == "WHERE":
+                # Root's 10 s summary. Only fills in a wearable we have no location
+                # for yet (dashboard started after its LOC FOUND); LOC events rule.
+                w = self.wearables.setdefault(kv["w"], {"moves": 0})
+                if "since" not in w:
+                    aid = int(kv["a"])
+                    if aid:
+                        w.update(anchor=aid, state="attached", rssi=int(kv["rssi"]), since=now)
+                        self.event("attach", f"Wearable {kv['w']} at Anchor {aid}  ({kv['rssi']} dBm, from WHERE)")
+                    else:
+                        w.update(state="lost", since=now)
             elif kind == "STALE":
                 self.event("stale", "Ignored late " + m["rest"])
             elif kind == "DUP":
@@ -204,6 +302,8 @@ class State:
                 w.setdefault("anchor", aid)
                 w["since"] = now
                 self.event("bad", f"{kv.get('kind', 'FALL')}: Wearable {kv['w']}, locating…")
+                if self.on_alert:
+                    self.on_alert(len(self.alerts))
             elif kind == "ALERTAT":
                 # The root's verdict on where it happened; the first ALERT is only mesh timing.
                 aid = int(kv["a"])
@@ -214,6 +314,20 @@ class State:
                         self.event("bad", f"{x['kind']}: Wearable {kv['w']} at Anchor {aid}  ({kv['rssi']} dBm)")
             elif kind == "MSG":
                 self.event("msg", "Message " + m["rest"])
+
+    def worn(self, wid, w, worn, now):
+        """Touch state from a SIGHT. Anchors close their 1 s windows at different
+        times, so right at a change they can disagree for a second; the flag
+        only needs not-worn to last not_worn_s, so that does no harm."""
+        w["worn_wall"] = now
+        if w.get("worn") != worn:
+            w["worn"], w["worn_change"] = worn, now
+        if not worn and not w.get("off_logged") and now - w["worn_change"] >= self.not_worn_s:
+            w["off_logged"] = True
+            self.event("worn", f"Wearable {wid} not worn for {self.not_worn_s:.0f} s")
+        elif worn and w.get("off_logged"):
+            w["off_logged"] = False
+            self.event("worn", f"Wearable {wid} worn again")
 
     def snapshot(self):
         now = time.time()
@@ -231,6 +345,8 @@ class State:
                 ],
                 "wearables": [
                     dict(w, id=k, age=now - w["since"],
+                         worn_for=now - w["worn_change"] if "worn_change" in w else None,
+                         worn_fresh="worn_wall" in w and now - w["worn_wall"] < 5,
                          heard=sorted(({"a": a, "avg": h["avg"], "n": h["n"], "age": now - h["wall"]}
                                        for a, h in w.get("heard", {}).items() if now - h["wall"] < 5),
                                       key=lambda h: -h["avg"]))
@@ -238,6 +354,10 @@ class State:
                 ],
                 "events": list(self.events)[:120],
                 "alerts": [dict(x, age=now - x["wall"]) for x in self.alerts[-20:]],
+                "rooms": dict(self.names["rooms"]),
+                "wnames": dict(self.names["wearables"]),
+                "notify": self.notify,
+                "not_worn_s": self.not_worn_s,
             }
 
 
@@ -309,6 +429,7 @@ h1{font-size:18px;margin:0}h2{font-size:13px;text-transform:uppercase;letter-spa
 .log{max-height:420px;overflow:auto}.ev{display:flex;gap:10px;padding:4px 0;border-bottom:1px solid var(--line)}
 .ev .t{flex:none;width:64px}.k-move,.k-attach{color:var(--acc);font-weight:600}.k-detach{color:var(--mut)}
 .k-bad{color:var(--bad);font-weight:600}.k-stale,.k-dup{color:var(--warn)}.k-root,.k-mesh{color:var(--ok)}
+.k-call{color:var(--acc)}.k-worn{color:var(--warn)}
 #fall{position:fixed;inset:0;z-index:9;display:none;align-items:center;justify-content:center;padding:16px;
 background:rgba(127,0,0,.55);animation:pulse 1s ease-in-out infinite alternate}
 @keyframes pulse{from{background:rgba(127,0,0,.4)}to{background:rgba(185,28,28,.75)}}
@@ -322,6 +443,7 @@ button{font:inherit;border:1px solid var(--line);background:var(--card);color:va
 </style></head><body><main>
 <div class="top"><h1>SafeNet walk test</h1>
 <div><span id="root" class="mut mono"></span> <button id="snd">🔕 sound off</button></div></div>
+<div id="notify" class="mut" style="font-size:13px;margin-top:4px"></div>
 <div id="banner" class="banner">Waiting for the root…</div>
 <div id="fall" role="alertdialog" aria-live="assertive"><div class="box">
 <div id="falltitle" class="big">⚠ FALL DETECTED</div><div id="fallwho" class="mut"></div><div id="fallloc" class="loc"></div>
@@ -332,7 +454,7 @@ button{font:inherit;border:1px solid var(--line);background:var(--card);color:va
 <h2>Anchors (mesh health)</h2><div id="anc" class="grid"></div>
 <h2>Messages at the root</h2><div class="card log" id="log"></div>
 <p class="mut" style="font-size:12px">Link RSSI: green ≥ −70 dBm, yellow ≥ −80, red below (a hop stops being usable
-around −83). HELLO every 3 s: yellow after 5 s, LOST after 10 s. Type a room name under each anchor; it stays in this browser.</p>
+around −83). HELLO every 3 s: yellow after 5 s, LOST after 10 s. Type a room name under each anchor; it is saved on the dashboard for every phone and used in the alert call.</p>
 </main><script>
 const $=id=>document.getElementById(id);
 let sound=false, lastBad=new Set(), actx=null;
@@ -342,7 +464,13 @@ $('snd').onclick=()=>{sound=!sound;try{localStorage.setItem('snd',sound?'1':'0')
  if(sound&&!actx)actx=new (window.AudioContext||window.webkitAudioContext)();sndLabel()};
 function beep(f){if(!sound||!actx)return;const o=actx.createOscillator(),g=actx.createGain();
  o.frequency.value=f;o.connect(g);g.connect(actx.destination);g.gain.value=.15;o.start();o.stop(actx.currentTime+.25)}
-function room(mac){try{return localStorage.getItem('room:'+mac)||''}catch(e){return ''}}
+let rooms={},wnames={};
+function room(mac){return rooms[mac]||''}
+function saveRoom(mac,name){rooms[mac]=name;return fetch('room',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mac,name})}).catch(()=>{})}
+// Room names used to live in each browser: hand them to the server once.
+function migrateRooms(s){try{for(const a of s.anchors){const old=localStorage.getItem('room:'+a.mac);
+ if(old&&!s.rooms[a.mac])saveRoom(a.mac,old);if(old)localStorage.removeItem('room:'+a.mac)}}catch(e){}}
+function wlabel(id){return wnames[id]?`${wnames[id]} (Wearable ${id})`:`Wearable ${id}`}
 function label(id,mac){const r=room(mac);return (id?'Anchor '+id:mac)+(r?' · '+r:'')}
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 function health(a){
@@ -361,6 +489,8 @@ function ago(s){return s===null||s===undefined?'—':s<60?s.toFixed(0)+' s':(s/6
 let editing=false;
 async function tick(){
  let s;try{s=await (await fetch('state')).json()}catch(e){$('banner').className='banner bad';$('banner').textContent='Dashboard server not reachable';return}
+ rooms=s.rooms||{};wnames=s.wnames||{};migrateRooms(s);
+ $('notify').textContent='Alerts: '+(s.notify||'off');
  $('root').textContent=`${s.port} · ${s.serial_ok?'connected':'NOT connected'} · last line ${ago(s.line_age)} ago · rx ${s.stat.rx||0} dup ${s.stat.dup||0} stale ${s.stat.stale||0}`;
  // banner
  const hs=s.anchors.map(a=>[a,health(a)]);const bad=hs.filter(x=>x[1][0]==='bad'),warn=hs.filter(x=>x[1][0]==='warn');
@@ -373,8 +503,9 @@ async function tick(){
  const nowBad=new Set(bad.map(x=>x[0].mac));for(const m of nowBad)if(!lastBad.has(m))beep(330);lastBad=nowBad;
  // wearables
  $('wear').innerHTML=s.wearables.length?s.wearables.map(w=>{const mac=(s.anchors.find(a=>a.id===w.anchor)||{}).mac;
-  return`<div class="card"><div class="mut">Wearable ${esc(w.id)}</div>
+  return`<div class="card"><div class="mut">${esc(wlabel(w.id))}</div>
   <div class="where">${w.state==='attached'?esc(label(w.anchor,mac)):w.state==='lost'?'not heard by any anchor':'not connected'}</div>
+  ${w.worn===false&&w.worn_fresh&&w.worn_for>=s.not_worn_s?`<div class="pill warn" style="margin-bottom:6px">Not worn · ${ago(w.worn_for)}</div>`:''}
   <div class="row"><span>State</span><span class="pill ${w.state==='attached'?'ok':'warn'}">${w.state}</span></div>
   <div class="row"><span>RSSI at anchor</span><span>${w.rssi??'—'} dBm</span></div>
   <div class="row"><span>Heard by</span><span>${w.heard&&w.heard.length?w.heard.map(h=>`A${esc(h.a)} ${h.avg} dBm`).join(', '):'—'}</span></div>
@@ -392,7 +523,7 @@ async function tick(){
   <div class="row"><span>nRF frames ok / bad</span><span>${a.uok} / ${a.ubad}</span></div>
   <div class="row"><span>Uptime</span><span>${ago(a.up)}</span></div></div>`).join('')||'<div class="card mut">No anchors yet.</div>';
   document.querySelectorAll('.room').forEach(i=>{i.onfocus=()=>editing=true;
-   i.onblur=()=>{editing=false;try{localStorage.setItem('room:'+i.dataset.mac,i.value)}catch(e){}};
+   i.onblur=()=>{editing=false;const v=i.value.trim();if(v!==room(i.dataset.mac))saveRoom(i.dataset.mac,v)};
    i.onkeydown=e=>{if(e.key==='Enter')i.blur()}});}
  // log
  $('log').innerHTML=s.events.map(e=>`<div class="ev"><span class="t mut mono">${new Date(e.wall*1000).toLocaleTimeString()}</span>
@@ -405,7 +536,7 @@ function falls(s){
  const open=s.alerts.filter(x=>!x.acked),cur=open[open.length-1];
  if(cur){const mac=(s.anchors.find(a=>a.id===cur.anchor)||{}).mac;
   $('falltitle').textContent=cur.kind==='SOS'?'⚠ SOS BUTTON PRESSED':'⚠ FALL DETECTED';
-  $('fallwho').textContent=`Wearable ${cur.w} · ${cur.kind}`;
+  $('fallwho').textContent=`${wlabel(cur.w)} · ${cur.kind}`;
   $('fallloc').textContent=cur.located?label(cur.anchor,mac):'Locating…';
   $('fallage').textContent=`${ago(cur.age)} ago`+(cur.located&&cur.rssi?` · ${cur.rssi} dBm at the anchor`:'');
   $('fallmore').textContent=open.length>1?`+${open.length-1} more unacknowledged`:'';
@@ -413,7 +544,7 @@ function falls(s){
   if(Math.floor(cur.age)%3===0)beep(988);
  }else{$('fall').style.display='none';showing=null}
  $('falls').innerHTML=s.alerts.length?s.alerts.slice().reverse().map(x=>{const mac=(s.anchors.find(a=>a.id===x.anchor)||{}).mac;
-  return`<div class="row"><span class="k-fall">${esc(x.kind)} · Wearable ${esc(x.w)} · ${x.located?esc(label(x.anchor,mac)):'locating…'}</span>
+  return`<div class="row"><span class="k-fall">${esc(x.kind)} · ${esc(wlabel(x.w))} · ${x.located?esc(label(x.anchor,mac)):'locating…'}</span>
   <span class="${x.acked?'mut':'k-fall'}">${new Date(x.wall*1000).toLocaleTimeString()} · ${x.acked?'acknowledged':'OPEN'}</span></div>`}).join('')
   :'<span class="mut">No falls.</span>';
 }
@@ -426,6 +557,9 @@ tick();setInterval(tick,700);
 def make_handler(state):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
+            if self.path == "/room":
+                self.post_room()
+                return
             m = re.fullmatch(r"/ack/(\d+)", self.path)
             if not m:
                 self.send_error(404)
@@ -434,7 +568,27 @@ def make_handler(state):
                 for x in state.alerts:
                     if x["n"] == int(m[1]) and not x["acked"]:
                         x["acked"] = time.time()
-                        state.event("root", f"Fall of Wearable {x['w']} acknowledged")
+                        state.event("root", f"{x['kind']} of Wearable {x['w']} acknowledged")
+            self.send_response(204)
+            self.end_headers()
+
+        def post_room(self):
+            """{"mac": "00:70:07:ad:7a:20", "name": "kitchen"}; an empty name clears it."""
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+                if n > 1024:
+                    raise ValueError("too long")
+                d = json.loads(self.rfile.read(n))
+                mac, room = str(d["mac"]).lower(), str(d.get("name", "")).strip()[:40]
+                if not MAC_RE.fullmatch(mac):
+                    raise ValueError("bad mac")
+                state.set_room(mac, room)
+            except (ValueError, KeyError, TypeError):
+                self.send_error(400)
+                return
+            except OSError as e:
+                self.send_error(500, f"cannot save names: {e}")
+                return
             self.send_response(204)
             self.end_headers()
 
@@ -475,8 +629,15 @@ def lan_ips():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("-p", "--port", help="root ESP serial port (default: the only /dev/ttyUSB*)")
-    ap.add_argument("--http", type=int, default=8080, help="dashboard port (default 8080)")
+    ap.add_argument("-p", "--port", default=os.environ.get("SN_PORT") or None,
+                    help="root ESP serial port (default: $SN_PORT, else the only /dev/ttyUSB*)")
+    ap.add_argument("--http", type=int, default=int(os.environ.get("SN_HTTP", 8080)),
+                    help="dashboard port (default: $SN_HTTP, else 8080)")
+    ap.add_argument("--names", default=NAMES_PATH, help="room / wearable names file")
+    ap.add_argument("--no-alerts", action="store_true", help="no push and no calls (bench work)")
+    ap.add_argument("--not-worn-s", type=float, default=float(os.environ.get("SN_NOT_WORN_S", 30)),
+                    help="flag a wearable as not worn after this long off the skin "
+                         "(default: $SN_NOT_WORN_S, else 30)")
     args = ap.parse_args()
 
     port = args.port
@@ -490,11 +651,25 @@ def main():
     log_path = os.path.join(LOG_DIR, time.strftime("walk_%Y-%m-%d_%H%M%S.log"))
     log = open(log_path, "a")
 
-    state = State(port)
+    state = State(port, args.names, args.not_worn_s)
+    if args.no_alerts:
+        state.notify = "OFF (--no-alerts)"
+    else:
+        cfg = sn_alert.Config()
+        alerter = sn_alert.Alerter(cfg, state.log, state.alert_view)
+        state.on_alert = alerter.submit
+        state.notify = cfg.summary()
+
+        def line_age():
+            with state.lock:
+                return time.time() - state.last_line if state.last_line else None
+        alerter.watch_root(line_age)
     threading.Thread(target=reader, args=(state, log, not args.port), daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", args.http), make_handler(state))
 
     print(f"Root console: {port}")
+    print(f"Alerts:       {state.notify}")
+    print(f"Not worn:     flagged after {args.not_worn_s:.0f} s off the skin")
     print(f"Raw log:      {os.path.relpath(log_path)}")
     print(f"Dashboard:    http://localhost:{args.http}/")
     for ip in lan_ips():

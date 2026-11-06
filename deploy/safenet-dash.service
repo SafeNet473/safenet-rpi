@@ -1,0 +1,21 @@
+# SafeNet dashboard + fall/SOS alerts on the Raspberry Pi 5.
+# Install: see deploy/README.md. Replace USER (twice) with your Pi login.
+[Unit]
+Description=SafeNet dashboard and fall alerts
+Wants=network-online.target
+After=network-online.target
+# Keep retrying forever: the root ESP may be plugged in after boot.
+StartLimitIntervalSec=0
+
+[Service]
+User=USER
+SupplementaryGroups=dialout
+WorkingDirectory=/home/USER/safenet
+# Twilio / ntfy secrets and SN_PORT; root-owned, mode 600.
+EnvironmentFile=/etc/safenet/safenet.env
+ExecStart=/usr/bin/python3 -u tools/safenet_dash.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
