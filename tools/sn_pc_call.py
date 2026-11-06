@@ -207,7 +207,7 @@ class Call:
         self.speaker = subprocess.Popen(
             ["pacat", "--playback", "--raw", "--format=s16le", "--rate=16000", "--channels=1",
              "--latency-msec=" + lat], stdin=subprocess.PIPE)
-        self.tone, self.level = args.tone, args.level
+        self.tone, self.level, self.mic_gain = args.tone, args.level, args.mic_gain
         self.mic = None if args.tone else subprocess.Popen(
             ["parec", "--raw", "--format=s16le", "--rate=16000", "--channels=1",
              "--latency-msec=" + lat], stdout=subprocess.PIPE)
@@ -288,10 +288,14 @@ class Call:
             time.sleep(max(0.0, t0 + k * FRAME_US / 1e6 - time.monotonic()))
 
     def mic_frames(self):
+        gain = 10 ** (self.mic_gain / 20)
         while True:
             pcm = self.mic.stdout.read(PCM_N * 2)
             if len(pcm) < PCM_N * 2:
                 return
+            if gain != 1:
+                pcm = struct.pack("<160h", *[max(-32768, min(32767, int(x * gain)))
+                                             for x in struct.unpack("<160h", pcm)])
             yield pcm
 
     def mic_loop(self):
@@ -330,6 +334,7 @@ def main():
     ap.add_argument("--key", default=DEV_KEY, help="AES-128 voice key, 32 hex digits")
     ap.add_argument("--tone", action="store_true",
                     help="send a 440 Hz tone (1 s on, 1 s off) instead of the mic")
+    ap.add_argument("--mic-gain", type=float, default=0, help="PC mic gain, dB")
     ap.add_argument("--level", type=float, default=-24, help="tone level, dBFS")
     ap.add_argument("--latency-ms", type=int, default=40, help="pacat/parec buffer")
     args = ap.parse_args()
