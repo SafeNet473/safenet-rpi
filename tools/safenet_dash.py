@@ -415,12 +415,14 @@ async function tick(){
  else if(warn.length){cls='warn';txt=warn.map(x=>`${label(x[0].id,x[0].mac)}: ${x[1][1]}`).join(' · ')}
  $('banner').className='banner '+cls;$('banner').textContent=txt;
  const nowBad=new Set(bad.map(x=>x[0].mac));for(const m of nowBad)if(!lastBad.has(m))beep(330);lastBad=nowBad;
- // wearables
+ // wearables. In a call the wearable stops beaconing: the root locates it by the
+ // call's link instead, at the RSSI last heard before the call.
+ const inCall=w=>w.call&&['LIVE','REPAIRING','GRACE'].includes(w.call.phase);
  $('wear').innerHTML=s.wearables.length?s.wearables.map(w=>{const mac=(s.anchors.find(a=>a.id===w.anchor)||{}).mac;
   return`<div class="card"><div class="mut">Wearable ${esc(w.id)}</div>
-  <div class="where">${w.state==='attached'?esc(label(w.anchor,mac)):w.state==='lost'?'not heard by any anchor':'not connected'}</div>
+  <div class="where">${w.state==='attached'?esc(label(w.anchor,mac))+(inCall(w)?' (in call)':''):w.state==='lost'?'not heard by any anchor':'not connected'}</div>
   <div class="row"><span>State</span><span class="pill ${w.state==='attached'?'ok':'warn'}">${w.state}</span></div>
-  <div class="row"><span>RSSI at anchor</span><span>${w.rssi??'—'} dBm</span></div>
+  <div class="row"><span>RSSI at anchor</span><span>${w.rssi??'—'} dBm${inCall(w)?' (before the call)':''}</span></div>
   <div class="row"><span>Heard by</span><span>${w.heard&&w.heard.length?w.heard.map(h=>`A${esc(h.a)} ${h.avg} dBm`).join(', '):'—'}</span></div>
   <div class="row"><span>Since</span><span>${ago(w.age)}</span></div>
   <div class="row"><span>Moves</span><span>${w.moves}</span></div>${callRow(w)}
