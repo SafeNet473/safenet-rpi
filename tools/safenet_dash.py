@@ -29,6 +29,8 @@ import os
 import re
 import socket
 import sys
+import fcntl
+import struct
 import termios
 import threading
 import time
@@ -62,6 +64,10 @@ def open_serial(path, baud=termios.B115200):
     attrs[3] = 0
     attrs[4] = attrs[5] = baud
     termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    # Opening the tty raises DTR and RTS, which on the root's dev board holds
+    # the ESP32 in reset (EN) or download mode (IO0): drop both, as pyserial
+    # with dtr=rts=False would. The root restarts once as the lines go low.
+    fcntl.ioctl(fd, termios.TIOCMBIC, struct.pack("I", termios.TIOCM_DTR | termios.TIOCM_RTS))
     return os.fdopen(fd, "rb", buffering=0)
 
 
