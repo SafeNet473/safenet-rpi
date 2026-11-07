@@ -8,3 +8,7 @@ sdkconfig.old
 # clangd: merged compile DB (regenerate with tools/compdb.py)
 compile_commands.json
 .cache/
+
+# Dashboard room/wearable names, written on the Pi
+safenet_names.json
+__pycache__/

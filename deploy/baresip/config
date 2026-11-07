@@ -1,0 +1,26 @@
+# SafeNet Pi: baresip as the SIP leg of a wearable voice call (tools/sn_pc_call.py
+# --sip). Registers with Twilio and answers calls at once. Audio goes through the
+# ALSA loopback card (snd-aloop): the bridge plays the wearable into
+# hw:Loopback,0,0 (baresip's mic is hw:Loopback,1,0); baresip plays the phone
+# into hw:Loopback,0,1 (the bridge records hw:Loopback,1,1). 8 kHz mono, as
+# PCMU, so baresip doesn't resample.
+poll_method		epoll
+sip_listen		0.0.0.0:5060
+call_local_timeout	120
+audio_player		alsa,hw:Loopback,0,1
+audio_source		alsa,hw:Loopback,1,0
+audio_alert		alsa,null
+ausrc_srate		8000
+auplay_srate		8000
+ausrc_channels		1
+auplay_channels		1
+audio_buffer		20-160
+module_path		/usr/lib/baresip/modules
+module			g711.so
+module			alsa.so
+module			stun.so
+module_app		account.so
+module_app		contact.so
+module_app		menu.so
+module_app		ctrl_tcp.so
+ctrl_tcp_listen		127.0.0.1:4444

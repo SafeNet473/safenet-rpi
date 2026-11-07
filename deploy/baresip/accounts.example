@@ -1,0 +1,4 @@
+# ~/.baresip/accounts on the Pi (chmod 600): the SIP user from the Twilio SIP
+# domain's credential list, which must also be selected under SIP Registration
+# (a 403 Forbidden on REGISTER otherwise). Never commit the real file.
+<sip:totem-001@safenet-umich.sip.twilio.com;transport=tcp>;auth_pass=<password>;answermode=auto;regint=300;audio_codecs=PCMU,PCMA
