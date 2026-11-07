@@ -208,6 +208,7 @@ class Call:
         self.seq = 0
         self.next_up = None
         self.stats = dict(up=0, bad=0, plc=0, down=0)
+        self.health = dict(n=0, sum=0, sq=0, pinned=0)
         lat = str(args.latency_ms)
         self.speaker = subprocess.Popen(
             ["pacat", "--playback", "--raw", "--format=s16le", "--rate=16000", "--channels=1",
@@ -267,8 +268,19 @@ class Call:
             self.stats["bad"] += 1
         else:
             self.stats["up"] += 1
-        self.speaker.stdin.write(self.lc3.decode(lc3))
+        pcm = self.lc3.decode(lc3)
+        self.audio_health(pcm)
+        self.speaker.stdin.write(pcm)
         self.speaker.stdin.flush()
+
+    def audio_health(self, pcm):
+        """Wearable audio level, DC offset and full-scale samples, for the 5 s line."""
+        x = struct.unpack("<160h", pcm)
+        h = self.health
+        h["n"] += len(x)
+        h["sum"] += sum(x)
+        h["sq"] += sum(v * v for v in x)
+        h["pinned"] += sum(1 for v in x if v >= 32000 or v <= -32000)
 
     def rx_loop(self):
         buf = bytearray()
@@ -337,8 +349,15 @@ class Call:
                 continue
             s = self.stats
             if self.live:
+                h, self.health = self.health, dict(n=0, sum=0, sq=0, pinned=0)
+                mic = ""
+                if h["n"]:
+                    rms = math.sqrt(h["sq"] / h["n"])
+                    mic = (f"; mic mean {h['sum'] / h['n']:+.0f}, rms "
+                           f"{20 * math.log10(max(rms, 1) / 32768):.0f} dBFS, "
+                           f"pinned {100 * h['pinned'] / h['n']:.1f}%")
                 print(f"live: from wearable {s['up']} frames ({s['bad']} undecryptable, "
-                      f"{s['plc']} concealed), to wearable {s['down']}", flush=True)
+                      f"{s['plc']} concealed), to wearable {s['down']}{mic}", flush=True)
 
 
     def maybe_hang_up(self):
