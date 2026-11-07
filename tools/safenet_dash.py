@@ -159,7 +159,7 @@ class State:
         """What sn_alert.Alerter needs to know about alert n, right now."""
         with self.lock:
             x = self.alerts[n - 1]
-            return {"kind": x["kind"], "located": bool(x.get("located")),
+            return {"kind": x["kind"], "located": bool(x.get("located")), "w": x["w"],
                     "acked": bool(x["acked"]), "place": self.place(x["anchor"]),
                     "who": self.names["wearables"].get(x["w"], f"wearable {x['w']}")}
 

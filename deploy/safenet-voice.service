@@ -1,0 +1,20 @@
+# SafeNet Pi: wearable voice calls to a phone. Root UART1 (FTDI adapter, 921600) <->
+# LC3/AES-CCM <-> ALSA loopback <-> baresip <-> Twilio <-> TWILIO_TO.
+# Twilio settings come from the same file as safenet-dash.service.
+[Unit]
+Description=SafeNet wearable voice calls (Twilio over SIP)
+Wants=safenet-sip.service
+After=safenet-sip.service
+StartLimitIntervalSec=0
+
+[Service]
+User=venkiyer
+SupplementaryGroups=dialout audio
+WorkingDirectory=/home/venkiyer/safenet
+EnvironmentFile=/etc/safenet/safenet.env
+ExecStart=/usr/bin/python3 -u tools/sn_pc_call.py --port /dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A5XK3RJT-if00-port0 --lc3 liblc3/liblc3.so --sip --sip-uri sip:totem-001@safenet-umich.sip.twilio.com
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

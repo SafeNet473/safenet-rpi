@@ -29,6 +29,15 @@ Configuration (environment; /etc/safenet/safenet.env under systemd):
   SN_CALL_HOUR_CAP     default 20 calls per hour in total (a runaway guard)
   SN_CALL_VOICE        default alice (same as call_me.py)
   SN_SILENT_PUSH_S     push when the root has been silent this long (default 120, 0 = off)
+  SN_VOICE_WAIT_S      wait this long for the wearable's voice call (tools/sn_pc_call.py
+                       --sip, safenet-voice.service) before calling; default 0 = don't wait
+  SN_VOICE_STATE       that bridge's state file (default logs/voice_state.json)
+
+Voice calls (SN_VOICE_WAIT_S > 0): the push goes out as before, then a fall
+gets one phone call. If the voice bridge reports its call answered, that call
+(alert text, then the wearer) was it and the announcement calls are skipped. If
+it fails, nobody answers, or no voice call starts within SN_VOICE_WAIT_S, the
+announcement calls go out as before. A wearer who cancels (green) gets none.
 
 Missing Twilio settings = dry run: the log says who would have been called.
 
@@ -80,6 +89,8 @@ class Config:
         self.max_calls = _num(env, "SN_CALL_MAX", 3, int)
         self.hour_cap = _num(env, "SN_CALL_HOUR_CAP", 20, int)
         self.silent_s = _num(env, "SN_SILENT_PUSH_S", 120)
+        self.voice_wait = _num(env, "SN_VOICE_WAIT_S", 0)
+        self.voice_state = env.get("SN_VOICE_STATE", "logs/voice_state.json")
 
     @property
     def twilio_ok(self):
@@ -173,8 +184,33 @@ class Alerter:
         except Exception as e:  # never let one alert's bug go unnoticed
             self.log("bad", f"Alert #{n}: notifier crashed: {e!r}")
 
+    def _voice(self, n, wid, since):
+        """Wait for the voice bridge's call for wearable wid (started after since).
+        Returns answered / failed / cancelled, or None if none started in time."""
+        cfg = self.cfg
+        start_by = time.monotonic() + cfg.voice_wait
+        give_up = start_by + 180  # once ringing, allow for 3 rounds of numbers
+        seen = None
+        while time.monotonic() < (give_up if seen else start_by):
+            if self.get(n)["acked"]:
+                return "acked"
+            try:
+                with open(cfg.voice_state) as f:
+                    v = json.load(f)
+            except (OSError, ValueError):
+                v = {}
+            if v.get("wearable") == wid and v.get("t", 0) >= since - 2:
+                if v.get("state") != seen:
+                    seen = v.get("state")
+                    self.log("call", f"Alert #{n}: voice call {seen}")
+                if seen in ("answered", "failed", "cancelled"):
+                    return seen
+            time.sleep(1)
+        return None
+
     def _alert(self, n):
         cfg = self.cfg
+        t_alert = time.time()
         deadline = time.monotonic() + cfg.locate_wait
         a = self.get(n)
         while not (a["located"] or a["acked"]) and time.monotonic() < deadline:
@@ -192,6 +228,14 @@ class Alerter:
                 self.log("call", f"Alert #{n}: push sent")
             except Exception as e:
                 self.log("bad", f"Alert #{n}: push failed: {e}")
+
+        if cfg.voice_wait > 0:
+            v = self._voice(n, a["w"], t_alert)
+            if v in ("answered", "cancelled", "acked"):
+                self.log("call", f"Alert #{n}: voice call {v}, no announcement calls")
+                return
+            self.log("call", f"Alert #{n}: no voice call ({v or 'none started'}): "
+                             f"announcement calls instead")
 
         for rnd in range(1, max(cfg.max_calls, 1) + 1):
             a = self.get(n)

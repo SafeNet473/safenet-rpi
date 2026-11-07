@@ -1,0 +1,18 @@
+# SafeNet Pi: baresip, the SIP leg of wearable voice calls (registers as
+# totem-001 with Twilio, answers at once; config in ~venkiyer/.baresip).
+[Unit]
+Description=SafeNet SIP client (baresip) for wearable voice calls
+Wants=network-online.target
+After=network-online.target sound.target
+StartLimitIntervalSec=0
+
+[Service]
+User=venkiyer
+SupplementaryGroups=audio
+ExecStart=/usr/bin/baresip -f /home/venkiyer/.baresip
+StandardInput=null
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
