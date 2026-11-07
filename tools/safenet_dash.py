@@ -11,6 +11,12 @@ Standard library only. Usage:
     python3 tools/safenet_dash.py -p /dev/ttyUSB3  # explicit root port
     python3 tools/safenet_dash.py --http 8080
 
+Worn: wearables with the touch sensor report worn=0/1 on every SIGHT. A
+card shows "worn" (green) or "not worn · m:ss" since it came off: yellow, red
+after --not-worn-s seconds ($SN_NOT_WORN_S, default 30), when the log also
+gets a line. Information only: no push, no call. A wearable in a call doesn't
+beacon, so its worn state is the one from before the call.
+
 Everything the root prints is also saved to logs/raw/walk_<date>.log with
 the PC's wall-clock time, for the write-up.
 
@@ -72,9 +78,10 @@ def open_serial(path, baud=termios.B115200):
 
 
 class State:
-    def __init__(self, port):
+    def __init__(self, port, not_worn_s=30.0):
         self.lock = threading.Lock()
         self.port = port
+        self.not_worn_s = not_worn_s
         self.serial_ok = False
         self.last_line = 0.0
         self.root_boots = 0
@@ -210,6 +217,8 @@ class State:
                     w.update(anchor=int(kv["a"]), state="attached", rssi=int(kv["avg"]), since=now)
                 if w.get("anchor") == int(kv["a"]) and w.get("state") == "attached":
                     w["rssi"] = int(kv["avg"])
+                if "worn" in kv:  # absent: anchor or wearable firmware without the touch flag
+                    self.worn(kv["w"], w, kv["worn"] == "1", now)
             elif kind == "STALE":
                 self.event("stale", "Ignored late " + m["rest"])
             elif kind == "DUP":
@@ -255,6 +264,19 @@ class State:
             elif kind == "REMOTE":
                 self.event("call", "Root: " + m["rest"])
 
+    def worn(self, wid, w, worn, now):
+        """Track worn / not worn from SIGHT lines. Several anchors report each
+        window, so this runs a few times a second; only changes count."""
+        w["worn_wall"] = now
+        if w.get("worn") != worn:
+            w["worn"], w["worn_change"] = worn, now
+        if not worn and not w.get("off_logged") and now - w["worn_change"] >= self.not_worn_s:
+            w["off_logged"] = True
+            self.event("worn", f"Wearable {wid} not worn for {self.not_worn_s:.0f} s")
+        elif worn and w.get("off_logged"):
+            w["off_logged"] = False
+            self.event("worn", f"Wearable {wid} worn again")
+
     def snapshot(self):
         now = time.time()
         with self.lock:
@@ -271,6 +293,8 @@ class State:
                 ],
                 "wearables": [
                     dict(w, id=k, age=now - w["since"],
+                         worn_for=now - w["worn_change"] if "worn_change" in w else None,
+                         worn_fresh="worn_wall" in w and now - w["worn_wall"] < 5,
                          heard=sorted(({"a": a, "avg": h["avg"], "n": h["n"], "age": now - h["wall"]}
                                        for a, h in w.get("heard", {}).items() if now - h["wall"] < 5),
                                       key=lambda h: -h["avg"]))
@@ -278,6 +302,7 @@ class State:
                 ],
                 "events": list(self.events)[:120],
                 "alerts": [dict(x, age=now - x["wall"]) for x in self.alerts[-20:]],
+                "not_worn_s": self.not_worn_s,
             }
 
 
@@ -361,6 +386,7 @@ max-width:520px;width:100%;text-align:center;box-shadow:0 10px 40px rgba(0,0,0,.
 #fall button{font-size:20px;padding:12px 22px;margin-top:14px;background:var(--bad);color:#fff;border:0;border-radius:10px}
 .k-fall{color:var(--bad);font-weight:800}
 .k-call{color:var(--acc);font-weight:600}
+.k-worn{color:var(--warn)}
 .calls{display:flex;gap:8px;margin-top:8px}.calls button{flex:1;padding:8px}
 button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;padding:4px 10px;cursor:pointer}
 </style></head><body><main>
@@ -401,6 +427,14 @@ function health(a){
  return['ok','healthy'];}
 function meter(r){if(r===null)return'';const p=Math.max(0,Math.min(100,(r+95)/50*100));
  const c=r>=-70?'var(--ok)':r>=-80?'var(--warn)':'var(--bad)';return`<div class="meter"><i style="width:${p}%;background:${c}"></i></div>`}
+function mmss(s){s=Math.max(0,Math.floor(s));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')}
+// Touch sensor: green "worn", or "not worn" with a timer since it came off
+// (yellow, red after not_worn_s). Nothing for wearables without the sensor;
+// "—" while no anchor hears it (in a call, or out of range).
+function wornRow(w,limit){if(w.worn===undefined||w.worn===null)return'';
+ if(!w.worn_fresh)return`<div class="row"><span>Worn</span><span class="mut">— (last: ${w.worn?'worn':'not worn'})</span></div>`;
+ if(w.worn)return`<div class="row"><span>Worn</span><span class="pill ok">worn</span></div>`;
+ return`<div class="row"><span>Worn</span><span class="pill ${w.worn_for>=limit?'bad':'warn'}">not worn · ${mmss(w.worn_for)}</span></div>`}
 function ago(s){return s===null||s===undefined?'—':s<60?s.toFixed(0)+' s':(s/60).toFixed(1)+' min'}
 let editing=false;
 async function tick(){
@@ -422,6 +456,7 @@ async function tick(){
   return`<div class="card"><div class="mut">Wearable ${esc(w.id)}</div>
   <div class="where">${w.state==='attached'?esc(label(w.anchor,mac))+(inCall(w)?' (in call)':''):w.state==='lost'?'not heard by any anchor':'not connected'}</div>
   <div class="row"><span>State</span><span class="pill ${w.state==='attached'?'ok':'warn'}">${w.state}</span></div>
+  ${wornRow(w,s.not_worn_s)}
   <div class="row"><span>RSSI at anchor</span><span>${w.rssi??'—'} dBm${inCall(w)?' (before the call)':''}</span></div>
   <div class="row"><span>Heard by</span><span>${w.heard&&w.heard.length?w.heard.map(h=>`A${esc(h.a)} ${h.avg} dBm`).join(', '):'—'}</span></div>
   <div class="row"><span>Since</span><span>${ago(w.age)}</span></div>
@@ -541,6 +576,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("-p", "--port", help="root ESP serial port (default: the only /dev/ttyUSB*)")
     ap.add_argument("--http", type=int, default=8080, help="dashboard port (default 8080)")
+    ap.add_argument("--not-worn-s", type=float, default=float(os.environ.get("SN_NOT_WORN_S", 30)),
+                    help="mark a wearable red after this long off the skin "
+                         "(default: $SN_NOT_WORN_S, else 30)")
     args = ap.parse_args()
 
     port = args.port
@@ -554,7 +592,7 @@ def main():
     log_path = os.path.join(LOG_DIR, time.strftime("walk_%Y-%m-%d_%H%M%S.log"))
     log = open(log_path, "a")
 
-    state = State(port)
+    state = State(port, args.not_worn_s)
     threading.Thread(target=reader, args=(state, log, not args.port), daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", args.http), make_handler(state))
 
