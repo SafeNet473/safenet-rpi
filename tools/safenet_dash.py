@@ -444,7 +444,13 @@ def reader(state, log, auto_port):
                         line = ANSI_RE.sub("", raw.decode(errors="replace")).strip()
                         if line:
                             log.write(f"{time.strftime('%H:%M:%S')} {line}\n")
-                            state.feed(line)
+                            # A garbled line (e.g. a burst as the port opens,
+                            # 2026-11-10) must not end this thread: skip it.
+                            try:
+                                state.feed(line)
+                            except (KeyError, ValueError, IndexError) as e:
+                                log.write(f"{time.strftime('%H:%M:%S')} DASH skipped "
+                                          f"unparsable line ({type(e).__name__}: {e})\n")
                     log.flush()
         except OSError as e:
             with state.lock:
