@@ -27,6 +27,13 @@ after --not-worn-s seconds ($SN_NOT_WORN_S, default 30), when the log also
 gets a line. Information only: no push, no call. A wearable in a call doesn't
 beacon, so its worn state is the one from before the call.
 
+Battery: wearables with a battery monitor (the PCB) report batt=<%> vbat=<mV>
+chg=<state> on every SIGHT. A card shows the level (yellow at or below
+--low-batt-pct, $SN_LOW_BATT_PCT, default 20; red at half that), the voltage
+and the charger state, and the log gets a line when it goes low on battery,
+when charging starts or finishes, and on a charger fault. The level comes
+from the voltage, so it reads high while charging.
+
 Everything the root prints is also saved to logs/raw/walk_<date>.log with
 the PC's wall-clock time, for the write-up.
 
@@ -129,10 +136,11 @@ def save_names(path, names):
 
 
 class State:
-    def __init__(self, port, names_path=NAMES_PATH, not_worn_s=30.0):
+    def __init__(self, port, names_path=NAMES_PATH, not_worn_s=30.0, low_batt_pct=20):
         self.lock = threading.Lock()
         self.port = port
         self.not_worn_s = not_worn_s
+        self.low_batt_pct = low_batt_pct
         self.serial_ok = False
         self.last_line = 0.0
         self.root_boots = 0
@@ -303,6 +311,9 @@ class State:
                     w["rssi"] = int(kv["avg"])
                 if "worn" in kv:  # absent: anchor or wearable firmware without the touch flag
                     self.worn(kv["w"], w, kv["worn"] == "1", now)
+                if "batt" in kv:  # absent: no battery monitor, or anchor firmware before it
+                    self.battery(kv["w"], w, int(kv["batt"]), int(kv.get("vbat", 0)),
+                                 kv.get("chg", "unknown"), now)
             elif kind == "WHERE":
                 # Root's 10 s summary. Only fills in a wearable we have no location
                 # for yet (dashboard started after its LOC FOUND); LOC events rule.
@@ -388,6 +399,25 @@ class State:
             w["off_logged"] = False
             self.event("worn", f"Wearable {wid} worn again")
 
+    def battery(self, wid, w, pct, mv, chg, now):
+        """Track the battery from SIGHT lines; log changes, not every report."""
+        prev = w.get("batt")
+        w["batt"] = {"pct": pct, "mv": mv, "chg": chg, "wall": now}
+        if prev is None or prev["chg"] != chg:
+            if chg == "charging":
+                self.event("batt", f"Wearable {wid} charging ({pct} %, {mv / 1000:.2f} V)")
+            elif chg == "full":
+                self.event("batt", f"Wearable {wid} fully charged ({mv / 1000:.2f} V)")
+            elif chg == "fault":
+                self.event("bad", f"Wearable {wid} charger fault ({mv / 1000:.2f} V): check the battery and its temperature")
+            elif prev is not None and chg == "discharging":
+                self.event("batt", f"Wearable {wid} unplugged ({pct} %)")
+        if chg == "discharging" and pct <= self.low_batt_pct and not w.get("low_logged"):
+            w["low_logged"] = True
+            self.event("bad", f"Wearable {wid} battery low: {pct} % ({mv / 1000:.2f} V)")
+        elif w.get("low_logged") and (chg != "discharging" or pct > self.low_batt_pct + 5):
+            w["low_logged"] = False
+
     def snapshot(self):
         now = time.time()
         with self.lock:
@@ -406,6 +436,7 @@ class State:
                     dict(w, id=k, age=now - w["since"],
                          worn_for=now - w["worn_change"] if "worn_change" in w else None,
                          worn_fresh="worn_wall" in w and now - w["worn_wall"] < 5,
+                         batt_fresh="batt" in w and now - w["batt"]["wall"] < 30,
                          heard=sorted(({"a": a, "avg": h["avg"], "n": h["n"], "age": now - h["wall"]}
                                        for a, h in w.get("heard", {}).items() if now - h["wall"] < 5),
                                       key=lambda h: -h["avg"]))
@@ -417,6 +448,7 @@ class State:
                 "wnames": dict(self.names["wearables"]),
                 "notify": self.notify,
                 "not_worn_s": self.not_worn_s,
+                "low_batt_pct": self.low_batt_pct,
             }
 
 
@@ -507,7 +539,7 @@ max-width:520px;width:100%;text-align:center;box-shadow:0 10px 40px rgba(0,0,0,.
 #fall button{font-size:20px;padding:12px 22px;margin-top:14px;background:var(--bad);color:#fff;border:0;border-radius:10px}
 .k-fall{color:var(--bad);font-weight:800}
 .k-call{color:var(--acc);font-weight:600}
-.k-worn{color:var(--warn)}
+.k-worn{color:var(--warn)}.k-batt{color:var(--acc)}
 .calls{display:flex;gap:8px;margin-top:8px}.calls button{flex:1;padding:8px}
 button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;padding:4px 10px;cursor:pointer}
 </style></head><body><main>
@@ -563,6 +595,15 @@ function wornRow(w,limit){if(w.worn===undefined||w.worn===null)return'';
  if(!w.worn_fresh)return`<div class="row"><span>Worn</span><span class="mut">— (last: ${w.worn?'worn':'not worn'})</span></div>`;
  if(w.worn)return`<div class="row"><span>Worn</span><span class="pill ok">worn</span></div>`;
  return`<div class="row"><span>Worn</span><span class="pill ${w.worn_for>=limit?'bad':'warn'}">not worn · ${mmss(w.worn_for)}</span></div>`}
+// Battery: level, voltage and charger state. Yellow at or below low_batt_pct, red at
+// half of it (on battery only); "—" while no anchor hears it.
+function battRow(w,low){const b=w.batt;if(!b)return'';
+ if(!w.batt_fresh)return`<div class="row"><span>Battery</span><span class="mut">— (last: ${b.pct} %)</span></div>`;
+ const v=(b.mv/1000).toFixed(2)+' V';
+ if(b.chg==='fault')return`<div class="row"><span>Battery</span><span class="pill bad">charger fault · ${v}</span></div>`;
+ const cls=b.chg!=='discharging'?'ok':b.pct<=low/2?'bad':b.pct<=low?'warn':'ok';
+ const tag=b.chg==='charging'?' · charging':b.chg==='full'?' · full':'';
+ return`<div class="row"><span>Battery</span><span><span class="mut">${v}</span> <span class="pill ${cls}">${b.pct} %${tag}</span></span></div>`}
 function ago(s){return s===null||s===undefined?'—':s<60?s.toFixed(0)+' s':(s/60).toFixed(1)+' min'}
 let editing=false;
 async function tick(){
@@ -587,6 +628,7 @@ async function tick(){
   <div class="where">${w.state==='attached'?esc(label(w.anchor,mac))+(inCall(w)?' (in call)':''):w.state==='lost'?'not heard by any anchor':'not connected'}</div>
   <div class="row"><span>State</span><span class="pill ${w.state==='attached'?'ok':'warn'}">${w.state}</span></div>
   ${wornRow(w,s.not_worn_s)}
+  ${battRow(w,s.low_batt_pct)}
   <div class="row"><span>RSSI at anchor</span><span>${w.rssi??'—'} dBm${inCall(w)?' (before the call)':''}</span></div>
   <div class="row"><span>Heard by</span><span>${w.heard&&w.heard.length?w.heard.map(h=>`A${esc(h.a)} ${h.avg} dBm`).join(', '):'—'}</span></div>
   <div class="row"><span>Since</span><span>${ago(w.age)}</span></div>
@@ -736,6 +778,9 @@ def main():
     ap.add_argument("--not-worn-s", type=float, default=float(os.environ.get("SN_NOT_WORN_S", 30)),
                     help="flag a wearable as not worn after this long off the skin "
                          "(default: $SN_NOT_WORN_S, else 30)")
+    ap.add_argument("--low-batt-pct", type=int, default=int(os.environ.get("SN_LOW_BATT_PCT", 20)),
+                    help="warn when a wearable on battery is at or below this level "
+                         "(default: $SN_LOW_BATT_PCT, else 20)")
     args = ap.parse_args()
 
     port = args.port
@@ -749,7 +794,7 @@ def main():
     log_path = os.path.join(LOG_DIR, time.strftime("walk_%Y-%m-%d_%H%M%S.log"))
     log = open(log_path, "a")
 
-    state = State(port, args.names, args.not_worn_s)
+    state = State(port, args.names, args.not_worn_s, args.low_batt_pct)
     if args.no_alerts:
         state.notify = "OFF (--no-alerts)"
     else:
