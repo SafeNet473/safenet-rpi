@@ -2,7 +2,7 @@
 
 A fall or SOS call from a wearable goes to a phone:
 
-    wearable -> anchor -> mesh -> root UART1 (FTDI, 921600) -> tools/sn_pc_call.py --sip
+    wearable -> anchor -> mesh -> root USB (921600) -> safenet-mux -> tools/sn_pc_call.py --sip
       -> ALSA loopback (8 kHz) -> baresip (registered with Twilio) -> Twilio -> phone
 
 When the root reports the call LIVE, the bridge asks Twilio (REST) to call the
@@ -26,7 +26,10 @@ Failed, or no voice call in time: the announcement calls go out as before.
    baresip/accounts.example with the password (chmod 600).
 4. liblc3 for the bridge: copy ncs/v3.4.1/modules/lib/liblc3/{include,src} to
    ~/safenet/liblc3 and `gcc -O2 -fPIC -shared -Iinclude src/*.c -lm -o liblc3.so`.
-5. FTDI adapter on the root's UART1 (GPIO25 TX, GPIO26 RX, GND) into a Pi USB port.
+5. Nothing to wire: calls share the root's USB with the dashboard through
+   safenet-mux (README 1.6). Old root firmware without CONFIG_SN_PI_LINK_CONSOLE
+   needs an FTDI on its UART1 (GPIO25 TX, GPIO26 RX, GND) and
+   `--port /dev/serial/by-id/usb-FTDI_...` in safenet-voice.service.
 6. `sudo cp safenet-sip.service safenet-voice.service /etc/systemd/system/`,
    `sudo systemctl daemon-reload`, `sudo systemctl enable --now safenet-sip safenet-voice`,
    add `SN_VOICE_WAIT_S=40` to /etc/safenet/safenet.env, restart safenet-dash.

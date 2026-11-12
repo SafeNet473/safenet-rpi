@@ -108,10 +108,18 @@ if it ever leaks, rotate it in the Twilio console (Account → API keys & tokens
 
 ```bash
 cd ~/safenet
-sed "s/USER/$USER/g" deploy/safenet-dash.service | sudo tee /etc/systemd/system/safenet-dash.service
+for u in safenet-mux safenet-dash; do
+  sed "s/USER/$USER/g" deploy/$u.service | sudo tee /etc/systemd/system/$u.service
+done
 sudo systemctl daemon-reload
-sudo systemctl enable --now safenet-dash
+sudo systemctl enable --now safenet-mux safenet-dash
 ```
+
+`safenet-mux` owns the root's USB (`SN_PORT`, 921600) and splits it into
+`/run/safenet/root-text` (the dashboard) and `/run/safenet/root-voice` (voice
+calls, VOICE.md). The root firmware must be built with
+`CONFIG_SN_PI_LINK_CONSOLE=y` (the default). `journalctl -u safenet-mux` prints
+frame and drop counts every 30 s.
 
 Do Test 1 first if you don't want a half-configured service making calls.
 

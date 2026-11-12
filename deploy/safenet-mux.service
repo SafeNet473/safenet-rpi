@@ -1,0 +1,23 @@
+# SafeNet: shares the root ESP's one USB console (CP2102, SN_PORT, 921600)
+# between the dashboard and voice calls. Offers /run/safenet/root-text (log
+# lines and Call/End commands, for safenet-dash) and /run/safenet/root-voice
+# (sn_link frames, for safenet-voice). Root firmware needs
+# CONFIG_SN_PI_LINK_CONSOLE=y. Replace USER (twice) with your Pi login.
+[Unit]
+Description=SafeNet root USB mux (dashboard text + voice frames)
+# Keep retrying forever: the root ESP may be plugged in after boot.
+StartLimitIntervalSec=0
+
+[Service]
+User=USER
+SupplementaryGroups=dialout
+WorkingDirectory=/home/USER/safenet
+# Only SN_PORT is used from it.
+EnvironmentFile=/etc/safenet/safenet.env
+RuntimeDirectory=safenet
+ExecStart=/usr/bin/python3 -u tools/sn_root_mux.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

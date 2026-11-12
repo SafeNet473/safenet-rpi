@@ -97,7 +97,11 @@ def open_serial(path, baud=115200):
         # Opening the tty raises DTR and RTS, which on some root dev boards holds
         # the ESP32 in reset (EN) or download mode (IO0): drop both, as pyserial
         # with dtr=rts=False would. The root may restart once as the lines go low.
-        fcntl.ioctl(fd, termios.TIOCMBIC, struct.pack("I", termios.TIOCM_DTR | termios.TIOCM_RTS))
+        # The pty from sn_root_mux.py has no modem lines: nothing to drop there.
+        try:
+            fcntl.ioctl(fd, termios.TIOCMBIC, struct.pack("I", termios.TIOCM_DTR | termios.TIOCM_RTS))
+        except OSError:
+            pass
     except BaseException:
         os.close(fd)
         raise
