@@ -16,6 +16,10 @@ dashboard's alerter (tools/sn_alert.py) still pushes, then waits for the
 bridge's logs/voice_state.json. Answered or cancelled: no announcement calls.
 Failed, or no voice call in time: the announcement calls go out as before.
 
+Voice keys: a wearable set up by the totem (tools/provision) has its own key,
+which the bridge reads from ~/.safenet/voice_keys.json at every call (--keys).
+Wearables not set up use the public development key (--key).
+
 ## Setup
 
 1. `sudo apt install baresip`, and the loopback card:
