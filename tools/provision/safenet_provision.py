@@ -1,0 +1,639 @@
+#!/usr/bin/env python3
+"""SafeNet setup on the totem (Raspberry Pi): one firmware per board type, IDs set here.
+
+Gives each board its identity over USB (protocol: sn_prov/sn_prov_proto.h):
+
+  * the customer's company ID (chosen once with `init`): the manufacturer ID in
+    the wearable's advertisement and the anchors' filter, and part of the mesh
+    ID, so customers never hear or join each other
+  * anchor nRF: an anchor ID 1-63. Its ESP32 copies the company ID from it
+    (an Argon's ESP32 has no USB), so plug in only the nRF's USB.
+  * wearable: a wearable ID 64-254 and its own voice key. The key is also
+    written to ~/.safenet/voice_keys.json for the call bridge (sn_pc_call.py).
+  * root ESP32 (the DevKit on the Pi): role root
+
+    python3 safenet_provision.py init --name "Maple House"
+    python3 safenet_provision.py run       # plug boards in one at a time
+    python3 safenet_provision.py list
+
+The root ESP32's port is normally held by safenet-mux. Stop the services while
+you provision it:  sudo systemctl stop safenet-dash safenet-voice safenet-mux
+
+Needs: pip install pyserial esptool. JLinkExe for wearable PCBs (SWD).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+try:
+    import serial
+    from serial.tools import list_ports
+except ImportError:  # pragma: no cover
+    sys.exit("pyserial is missing: pip install pyserial")
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_FW_DIR = HERE / "firmware"
+SAFENET_DIR = Path.home() / ".safenet"
+DEFAULT_REGISTRY = SAFENET_DIR / "provisioning.json"
+DEFAULT_KEYS = SAFENET_DIR / "voice_keys.json"
+
+COMPANY_MIN, COMPANY_MAX = 0x0001, 0xFFFE
+COMPANY_RESERVED = {0xFFFE}  # the team's bench value: never hand it to a customer
+ANCHOR_IDS = range(1, 64)
+WEARABLE_IDS = range(64, 255)
+
+# USB IDs -> what is probably on the other end.
+ESP_USB = {(0x10C4, 0xEA60), (0x1A86, 0x7523), (0x1A86, 0x55D4), (0x0403, 0x6001)}
+ZEPHYR_CDC_VID = 0x2FE3  # Zephyr's default USB VID: our nRF images
+SEGGER_VID = 0x1366      # J-Link
+UF2_BOOT_VIDS = {0x239A}  # Adafruit nRF52 UF2 bootloader
+
+# The root's console moves from 115200 to the Pi link's 921600 a second after boot.
+BAUDS = {"esp32": (115200, 921600), "nrf": (115200,), "unknown": (115200, 921600)}
+
+PROV_RE = re.compile(r"SN-PROV v=\d+ [^\r\n]*")
+OK_RE = re.compile(r"SN-OK[^\r\n]*")
+ERR_RE = re.compile(r"SN-ERR[^\r\n]*")
+
+
+def say(msg: str = "") -> None:
+    print(msg, flush=True)
+
+
+# --------------------------------------------------------------------------- registry
+@dataclass
+class Registry:
+    path: Path
+    company: int = 0
+    name: str = ""
+    devices: list = field(default_factory=list)
+
+    @classmethod
+    def load(cls, path: Path) -> "Registry":
+        if not path.exists():
+            return cls(path)
+        d = json.loads(path.read_text())
+        return cls(path, d.get("company", 0), d.get("name", ""), d.get("devices", []))
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"company": self.company, "company_hex": f"0x{self.company:04X}",
+                                   "name": self.name, "devices": self.devices}, indent=2))
+        os.chmod(tmp, 0o600)
+        tmp.replace(self.path)
+
+    def find(self, uid: str, kind: str):
+        for d in self.devices:
+            if d["uid"] == uid and d["kind"] == kind:
+                return d
+        return None
+
+    def root(self):
+        for d in self.devices:
+            if d["kind"] == "esp32" and d["role"] == "root":
+                return d
+        return None
+
+    def used_ids(self, role: str) -> set:
+        return {d["id"] for d in self.devices if d["kind"] == "nrf" and d["role"] == role}
+
+    def pick_id(self, role: str, current: int, provisioned: bool) -> int:
+        """A board seen before keeps its ID. A new one keeps the ID it was built
+        with if that is free (so boards already labelled keep their labels),
+        else gets the lowest free one."""
+        ids = ANCHOR_IDS if role == "anchor" else WEARABLE_IDS
+        used = self.used_ids(role)
+        if current in ids and current not in used and not provisioned:
+            return current
+        for i in ids:
+            if i not in used:
+                return i
+        raise SystemExit(f"no free {role} IDs left for this company")
+
+    def record(self, kind: str, role: str, uid: str, dev_id: int, board: str, port: str) -> None:
+        d = self.find(uid, kind)
+        entry = {"kind": kind, "role": role, "uid": uid, "id": dev_id, "board": board,
+                 "port": port, "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+        if d:
+            d.update(entry)
+        else:
+            self.devices.append(entry)
+        self.save()
+
+
+class Keys:
+    """Voice keys for the call bridge: {"<wearable id>": "<32 hex>"}, mode 600."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def load(self) -> dict:
+        try:
+            return json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def get(self, wid: int):
+        return self.load().get(str(wid))
+
+    def put(self, wid: int, key_hex: str) -> None:
+        d = self.load()
+        d[str(wid)] = key_hex
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=self.path.parent)
+        with os.fdopen(fd, "w") as f:
+            json.dump(d, f, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.path)
+
+
+# --------------------------------------------------------------------------- device link
+def parse_kv(line: str) -> dict:
+    return dict(kv.split("=", 1) for kv in line.split()[1:] if "=" in kv)
+
+
+class Device:
+    """One board's console. Log lines may interleave; replies start with SN-."""
+
+    def __init__(self, port: str, baud: int = 115200):
+        self.port, self.baud = port, baud
+        s = serial.Serial()
+        s.port, s.baudrate, s.timeout = port, baud, 0.1
+        s.dtr = False  # don't pulse an ESP32 DevKit's auto-reset on open
+        s.rts = False
+        s.open()
+        self.s = s
+        self.buf = ""
+
+    def close(self) -> None:
+        try:
+            self.s.close()
+        except Exception:
+            pass
+
+    def send(self, line: str) -> None:
+        self.s.write((line + "\r\n").encode())
+        self.s.flush()
+
+    def wait_for(self, patterns, timeout: float):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                chunk = self.s.read(256)
+            except serial.SerialException:
+                return None  # rebooted or unplugged
+            if chunk:
+                self.buf += chunk.decode("latin1", "replace")
+                for pat in patterns:
+                    m = pat.search(self.buf)
+                    if m:
+                        self.buf = self.buf[m.end():]
+                        return m.group(0)
+                self.buf = self.buf[-4096:]
+        return None
+
+    def query(self, timeout: float):
+        end = time.time() + timeout
+        while time.time() < end:
+            self.send("SN?")
+            line = self.wait_for([PROV_RE], 1.0)
+            if line:
+                return parse_kv(line)
+        return None
+
+    def command(self, line: str, timeout: float = 5.0):
+        self.send(line)
+        return self.wait_for([OK_RE, ERR_RE], timeout)
+
+
+class PortBusy(Exception):
+    pass
+
+
+def open_any(port: str, kind: str, timeout: float = 4.0):
+    """Opens the port at whichever baud the board answers on. Returns (Device, info)."""
+    for baud in BAUDS.get(kind, BAUDS["unknown"]):
+        try:
+            dev = Device(port, baud)
+        except serial.SerialException as e:
+            if "busy" in str(e).lower() or "denied" in str(e).lower() or "lock" in str(e).lower():
+                raise PortBusy(str(e))
+            return None, None
+        info = dev.query(timeout)
+        if info:
+            return dev, info
+        dev.close()
+    return None, None
+
+
+def query_port(port: str, kind: str = "unknown", timeout: float = 4.0):
+    dev, info = open_any(port, kind, timeout)
+    if dev:
+        dev.close()
+    return info
+
+
+def wait_back(port: str, kind: str, timeout: float = 20.0):
+    end = time.time() + timeout
+    time.sleep(1.0)
+    while time.time() < end:
+        try:
+            info = query_port(port, kind, 2.5)
+        except PortBusy:
+            info = None
+        if info:
+            return info
+        time.sleep(0.5)
+    return None
+
+
+# --------------------------------------------------------------------------- flashing
+def manifest(fw_dir: Path) -> dict:
+    m = fw_dir / "manifest.json"
+    return json.loads(m.read_text()) if m.exists() else {}
+
+
+def version_tuple(v: str):
+    return tuple(int(x) for x in re.findall(r"\d+", v or "0"))
+
+
+def image_for(fw_dir: Path, role: str, board: str):
+    """manifest.json maps "<role>/<board>" to an image file."""
+    name = manifest(fw_dir).get("images", {}).get(f"{role}/{board}")
+    return fw_dir / name if name else None
+
+
+def flash_esp32(port: str, fw_dir: Path) -> bool:
+    args = fw_dir / "esp32" / "flash_args"
+    if not args.exists():
+        say(f"  no ESP32 image in {args.parent}")
+        return False
+    say("  flashing the ESP32 (about 30 s)...")
+    r = subprocess.run([sys.executable, "-m", "esptool", "--chip", "esp32", "-p", port,
+                        "-b", "115200", "write_flash", "@flash_args"], cwd=args.parent)
+    return r.returncode == 0
+
+
+def find_uf2_drive(timeout: float):
+    """A mounted UF2 bootloader drive holds INFO_UF2.TXT. A headless Pi mounts
+    nothing by itself, so new FAT partitions get mounted with udisksctl."""
+    end = time.time() + timeout
+    tried = set()
+    while time.time() < end:
+        cands = []
+        if os.name == "nt":
+            cands = [Path(f"{c}:/") for c in "DEFGHIJKLMNOPQRSTUVWXYZ"]
+        else:
+            try:
+                for line in Path("/proc/mounts").read_text().splitlines():
+                    cands.append(Path(line.split()[1].replace("\\040", " ")))
+            except OSError:
+                pass
+        for c in cands:
+            try:
+                if (c / "INFO_UF2.TXT").exists():
+                    return c
+            except OSError:
+                pass
+        if os.name != "nt" and shutil.which("lsblk") and shutil.which("udisksctl"):
+            out = subprocess.run(["lsblk", "-rno", "PATH,FSTYPE,MOUNTPOINT"],
+                                 capture_output=True, text=True).stdout
+            for row in out.splitlines():
+                p = row.split()
+                if len(p) == 2 and p[1] == "vfat" and p[0] not in tried:
+                    tried.add(p[0])
+                    subprocess.run(["udisksctl", "mount", "-b", p[0]], capture_output=True)
+        time.sleep(0.5)
+    return None
+
+
+def flash_uf2(dev, image: Path) -> bool:
+    if not image or not image.exists():
+        say(f"  no image {image}")
+        return False
+    if dev is not None:
+        reply = dev.command("SN BOOT", 3.0)
+        dev.close()
+        if not reply or not reply.startswith("SN-OK"):
+            say("  the board did not jump into its bootloader by itself.")
+            dev = None
+    if dev is None:
+        say("  double-tap the board's reset button now...")
+    drive = find_uf2_drive(60)
+    if not drive:
+        say("  no UF2 drive appeared")
+        return False
+    say(f"  copying {image.name} to {drive} ...")
+    try:
+        shutil.copyfile(image, drive / image.name)
+    except OSError:
+        pass  # the drive vanishes as the board reboots mid-copy: normal
+    time.sleep(5)
+    return True
+
+
+def flash_pcb_jlink(hexfile: Path) -> bool:
+    """The team's rules for the wearable PCB (.claude/skills/flash-wearable-pcb):
+    JLinkExe loadfile at 100 kHz, never a full erase (it would reset REGOUT0
+    and wipe the factory BLE MAC). loadfile leaves the settings page, so the
+    IDs and voice key survive."""
+    exe = shutil.which("JLinkExe")
+    if not exe:
+        say("  JLinkExe is not installed: flash the PCB by hand, then plug its USB in again")
+        return False
+    if not hexfile or not hexfile.exists():
+        say(f"  no PCB image {hexfile}")
+        return False
+    with tempfile.TemporaryDirectory() as t:
+        cmd = Path(t) / "flash.jlink"
+        cmd.write_text(f"connect\nr\nh\nloadfile {hexfile.resolve()}\nr\ng\nexit\n")
+        for attempt in range(1, 4):
+            r = subprocess.run([exe, "-device", "NRF52840_XXAA", "-if", "SWD", "-speed", "100",
+                                "-autoconnect", "1", "-NoGui", "1", "-CommandFile", str(cmd)],
+                               capture_output=True, text=True, timeout=120)
+            if "Verifying flash" in r.stdout and "Done" in r.stdout and "O.K." in r.stdout:
+                return True
+            say(f"  JLink attempt {attempt} failed; reseat the clip")
+    return False
+
+
+# --------------------------------------------------------------------------- provisioning
+def classify(p) -> str:
+    vid = p.vid or 0
+    if (vid, p.pid or 0) in ESP_USB:
+        return "esp32"
+    if vid == ZEPHYR_CDC_VID:
+        return "nrf"
+    if vid == SEGGER_VID:
+        return "jlink"
+    if vid in UF2_BOOT_VIDS:
+        return "uf2boot"
+    return "unknown"
+
+
+def ask(prompt: str, choices: list, default=None, auto: bool = False) -> str:
+    if auto and default:
+        say(f"{prompt} -> {default}")
+        return default
+    opts = "/".join(c.upper() if c == default else c for c in choices)
+    while True:
+        a = input(f"{prompt} [{opts}] ").strip().lower() or (default or "")
+        if a in choices:
+            return a
+
+
+def matches(info: dict, company: int, kind: str, role: str, dev_id: int, want_key: bool) -> bool:
+    try:
+        ok = info.get("prov") == "1" and int(info.get("company", "0"), 16) == company
+    except ValueError:
+        return False
+    if kind == "esp32":
+        return ok and info.get("role") == role
+    return ok and int(info.get("id", 0)) == dev_id and (info.get("key") == "1" or not want_key)
+
+
+def provision(port: str, hint: str, reg: Registry, keys: Keys, fw_dir: Path, args) -> bool:
+    say(f"\n== {port} ({hint})")
+    try:
+        dev, info = open_any(port, hint, 6.0)
+    except PortBusy as e:
+        say(f"  {port} is in use ({e}). On the totem: "
+            "sudo systemctl stop safenet-dash safenet-voice safenet-mux")
+        return False
+
+    if info is None:
+        say("  no reply to SN? (blank board, or firmware from before provisioning)")
+        if hint == "esp32":
+            if ask("  flash the standard ESP32 firmware?", ["y", "n"], "y", args.yes) == "n":
+                return False
+            if not flash_esp32(port, fw_dir):
+                return False
+        elif hint == "nrf":
+            role = args.role or ask("  anchor or wearable?", ["anchor", "wearable"])
+            board = ask("  which board?", ["promicro_nrf52840", "particle_argon"],
+                        "promicro_nrf52840", args.yes)
+            if not flash_uf2(None, image_for(fw_dir, role, board)):
+                return False
+        else:
+            return False
+        info = wait_back(port, hint)
+        if info is None:
+            say("  still no reply after flashing; check the board and try again")
+            return False
+        dev = None
+    elif args.update and version_tuple(info.get("fw")) < version_tuple(manifest(fw_dir).get("fw", "0")):
+        say(f"  firmware {info.get('fw')} is older than {manifest(fw_dir).get('fw')}: updating")
+        kind, board = info.get("kind"), info.get("board", "")
+        if kind == "esp32":
+            dev.close()
+            flash_esp32(port, fw_dir)
+        elif board == "safenet_wearable":
+            dev.close()
+            flash_pcb_jlink(image_for(fw_dir, info.get("role"), board))
+        else:
+            flash_uf2(dev, image_for(fw_dir, info.get("role"), board))
+        dev = None
+        info = wait_back(port, info.get("kind", hint)) or info
+
+    if dev:
+        dev.close()
+    kind, uid, board = info.get("kind"), info.get("uid", "?"), info.get("board", "?")
+    say(f"  found {kind} {info.get('role')} on {board}, fw {info.get('fw')}, uid {uid}, "
+        f"company {info.get('company')}, id {info.get('id')}, provisioned {info.get('prov')}")
+
+    known = reg.find(uid, kind)
+    key_hex = None
+    if kind == "esp32":
+        root = reg.root()
+        if known:
+            role = known["role"]
+        elif args.role in ("root", "anchor"):
+            role = args.role
+        elif root is None:
+            role = ask("  this company has no root yet. Is this the root (the ESP32 on the Pi)?",
+                       ["root", "anchor"], "root", args.yes)
+        else:
+            role = "anchor"
+        if role == "root" and root and root["uid"] != uid:
+            say(f"  there is already a root ({root['uid']}); this one becomes an anchor")
+            role = "anchor"
+        cmd, dev_id = f"SN SET company=0x{reg.company:04X} role={role}", 0
+    else:
+        role = info["role"]
+        prov = info.get("prov") == "1" and int(info.get("company", "0"), 16) == reg.company
+        dev_id = known["id"] if known else reg.pick_id(role, int(info.get("id", 0)), prov)
+        cmd = f"SN SET company=0x{reg.company:04X} id={dev_id}"
+        if role == "wearable":
+            key_hex = keys.get(dev_id) if known else None
+            key_hex = key_hex or secrets.token_hex(16)
+            cmd += f" key={key_hex}"
+
+    if matches(info, reg.company, kind, role, dev_id, want_key=False) and \
+            (kind != "nrf" or role != "wearable" or (info.get("key") == "1" and keys.get(dev_id))):
+        say("  already set up for this company")
+    else:
+        try:
+            other = int(info.get("company", "0"), 16)
+        except ValueError:
+            other = 0
+        if info.get("prov") == "1" and other != reg.company and not args.yes:
+            if ask(f"  this board belongs to company 0x{other:04X}. Move it to "
+                   f"0x{reg.company:04X}?", ["y", "n"], "n") == "n":
+                return False
+        dev, info2 = open_any(port, kind)
+        if not dev:
+            say("  lost the board")
+            return False
+        try:
+            reply = dev.command(cmd, 5.0)
+        finally:
+            dev.close()
+        if not reply or not reply.startswith("SN-OK"):
+            say(f"  the board refused: {reply}")
+            return False
+        if key_hex:
+            keys.put(dev_id, key_hex)  # before the reboot: the board has it now
+        info = wait_back(port, kind)
+        if not info:
+            say("  the board did not come back after saving")
+            return False
+
+    if not matches(info, reg.company, kind, role, dev_id, want_key=key_hex is not None):
+        say(f"  VERIFY FAILED: the board reports {info}")
+        return False
+    reg.record(kind, role, uid, dev_id, board, port)
+    label = f"ESP32 {role.upper()}" if kind == "esp32" else f"{role.upper()} {dev_id}"
+    say(f"  OK  {label}  company 0x{reg.company:04X}  (write this on the board)")
+    if kind == "nrf" and role == "anchor":
+        say("  its ESP32 picks up the company ID from this nRF and restarts once by itself")
+    return True
+
+
+def ports_now() -> dict:
+    return {p.device: p for p in list_ports.comports()}
+
+
+def cmd_run(args) -> int:
+    reg = Registry.load(args.registry)
+    if not reg.company:
+        say('No company yet. Run:  safenet_provision.py init --name "<customer>"')
+        return 1
+    keys = Keys(args.keys)
+    fw_dir = Path(args.firmware)
+    say(f"Company 0x{reg.company:04X} {reg.name!r}: {len(reg.devices)} boards so far.")
+
+    if args.port:
+        hint = "unknown"
+        for p in list_ports.comports():
+            if p.device == args.port:
+                hint = classify(p)
+        if hint in ("unknown", "jlink"):
+            info = query_port(args.port, "unknown")
+            hint = info["kind"] if info else hint
+        return 0 if provision(args.port, hint, reg, keys, fw_dir, args) else 2
+
+    seen = set(ports_now())
+    say("Plug in one board at a time (Ctrl+C to finish).")
+    try:
+        while True:
+            now = ports_now()
+            for dev, p in now.items():
+                if dev in seen:
+                    continue
+                kind = classify(p)
+                if kind == "uf2boot":
+                    say(f"\n{dev}: a board in UF2 bootloader mode. Press its reset once.")
+                elif kind == "jlink":
+                    say(f"\n{dev}: a J-Link. Plug the wearable PCB's own USB in to set it up; "
+                        "--update reflashes it over SWD")
+                elif kind != "unknown":
+                    time.sleep(1.5)  # let it boot
+                    provision(dev, kind, reg, keys, fw_dir, args)
+                    say("\nNext board (Ctrl+C to finish).")
+            seen = set(ports_now())
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        say("")
+    return cmd_list(args)
+
+
+def cmd_init(args) -> int:
+    reg = Registry.load(args.registry)
+    if reg.company and not args.force:
+        say(f"Company 0x{reg.company:04X} ({reg.name}) is already set up in {args.registry}. "
+            "Use --force to start over.")
+        return 1
+    if args.company is not None:
+        company = int(args.company, 0)
+    else:
+        company = random.choice([c for c in range(COMPANY_MIN, COMPANY_MAX + 1)
+                                 if c not in COMPANY_RESERVED])
+    if not COMPANY_MIN <= company <= COMPANY_MAX or company in COMPANY_RESERVED:
+        say("company must be 0x0001..0xFFFD (0xFFFE is the bench value, 0xFFFF the default)")
+        return 1
+    reg = Registry(args.registry, company, args.name or "", [])
+    reg.save()
+    say(f"Company ID 0x{company:04X} ({reg.name or 'unnamed'}) saved to {args.registry}")
+    return 0
+
+
+def cmd_list(args) -> int:
+    reg = Registry.load(args.registry)
+    keys = Keys(args.keys).load()
+    say(f"Company 0x{reg.company:04X} {reg.name!r}")
+    for d in sorted(reg.devices, key=lambda d: (d["kind"], d["role"], d["id"])):
+        ident = d["role"] if d["kind"] == "esp32" else f"{d['role']} {d['id']}"
+        extra = ""
+        if d["role"] == "wearable":
+            extra = "  key ok" if str(d["id"]) in keys else "  NO KEY on the Pi"
+        say(f"  {d['kind']:6} {ident:14} {d.get('board', ''):20} uid={d['uid']}  {d['time']}{extra}")
+    if reg.devices and not reg.root():
+        say("  WARNING: no root ESP32 yet")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY)
+    ap.add_argument("--keys", type=Path, default=DEFAULT_KEYS,
+                    help="voice keys for the call bridge (sn_pc_call.py --keys)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    a = sub.add_parser("init", help="choose this customer's company ID")
+    a.add_argument("--company", help="0x0001..0xFFFD (default: random)")
+    a.add_argument("--name", help="customer / site name")
+    a.add_argument("--force", action="store_true")
+    a.set_defaults(fn=cmd_init)
+
+    a = sub.add_parser("run", help="set up boards as they are plugged in")
+    a.add_argument("--port", help="only this serial port, then exit")
+    a.add_argument("--firmware", default=str(DEFAULT_FW_DIR))
+    a.add_argument("--role", choices=["root", "anchor", "wearable"],
+                   help="skip the question (ESP32: root/anchor; blank nRF: anchor/wearable)")
+    a.add_argument("--update", action="store_true", help="reflash boards with older firmware")
+    a.add_argument("--yes", action="store_true", help="accept the defaults without asking")
+    a.set_defaults(fn=cmd_run)
+
+    a = sub.add_parser("list", help="this company's boards")
+    a.set_defaults(fn=cmd_list)
+
+    args = ap.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
