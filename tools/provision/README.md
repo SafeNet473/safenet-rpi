@@ -24,8 +24,12 @@ public `CONFIG_CIS_DEV_KEY`. The Pi keeps a copy in `~/.safenet/voice_keys.json`
 
 **Boards never set up** behave exactly as before: `CONFIG_SN_COMPANY_ID`,
 `CONFIG_SN_ANCHOR_ID` / `CONFIG_SN_WEARABLE_ID`, `CONFIG_CIS_DEV_KEY`,
-`CONFIG_SN_ROOT_MAC`, `CONFIG_SN_MESH_ID_LAST`. Bench builds and the dashboard need
-no changes.
+`CONFIG_SN_MESH_ID_LAST`. Bench builds and the dashboard need no changes.
+
+**The ESP32's role is its image.** The root (safenet-root) and the anchors'
+ESP32 (safenet-anchor `esp/`) are different images. `run` flashes the image
+for the role it picks, and reflashes an ESP32 that runs the other one. The
+firmware refuses an `SN SET … role=` that doesn't match its image.
 
 ## Using it
 
@@ -81,51 +85,42 @@ SN ERASE                               back to the build defaults
 SN BOOT                                Pro Micro / Argon: reboot into the UF2 drive
 ```
 
-## What changed in the firmware
+## Where the firmware side lives
 
-- **`sn_prov/`**: the line protocol (`sn_prov_proto.h`) and its parser, plain C,
-  shared by Zephyr, ESP-IDF and the host test.
-- **`nrf_common/sn_prov.c`**: storage under `snprov/` in Zephyr settings, the
-  console line handler, and getters.
-  - `anchor_nrf/` and `wearable_voice/` feed their console keys through
-    `sn_prov_console_char()`.
-  - The scan filter, the link's `src_id`, the beacon's company and wearable ID, and
-    the voice key now come from the getters.
-- **`safenet_proto.h`**: `sn_nrf_status_t` gains `uint16_t company` (10 bytes).
-  - The ESP32 accepts both sizes.
-  - Older ESP32s ignore the longer frame, as they already ignore its contents.
-- **`safenet_esp/main/sn_prov_esp.c`**:
-  - stores the role and company ID in NVS,
-  - decides root or anchor at boot,
-  - sets the mesh ID (`5a fe 51 7e` + company ID),
-  - handles `SN ...` lines on the root through the existing console line callback,
-  - adopts the nRF's company ID on anchors.
-- **`tools/sn_pc_call.py`**: `--keys`, one key per wearable.
+The protocol and its parser are in safenet-common (`common/` here):
+`sn_prov/sn_prov_proto.h`, `sn_prov/sn_prov_parse.c`, the nRF storage in
+`nrf/sn_prov.c` and the ESP32's in `esp/sn_esp_core/sn_prov_esp.c`.
+
+- **Wearable and anchor nRF** (safenet-wearable, safenet-anchor `nrf/`): the
+  scan filter, the link's `src_id`, the beacon's company and wearable ID and the
+  voice key come from the `sn_prov` getters; console keys go through
+  `sn_prov_console_char()` first.
+- **ESP32** (safenet-root, safenet-anchor `esp/`): stores the role and company
+  in NVS, sets the mesh ID (`5a fe 51 7e` + company ID), takes `SN ...` lines on
+  the root's console, and on anchors adopts the nRF's company ID from
+  `sn_nrf_status_t.company` (10 bytes; 8-byte frames from older nRFs are accepted).
+- **`tools/sn_pc_call.py`** (this repo): `--keys`, one key per wearable.
 
 ## Tests
 
-- **`sn_prov/test_sn_prov_parse.c`**: 39 checks on the parser
-  (`cc -std=c11 -Wall -Wextra -o t sn_prov/test_sn_prov_parse.c sn_prov/sn_prov_parse.c && ./t`).
-- **`tools/provision/test/test_provision.py`**: 27 checks. It runs the whole totem
-  flow against fake boards on pseudo-terminals, which answer through the same C
-  parser. It covers:
-  - one root per company,
-  - IDs kept or reassigned,
-  - a different key per wearable, with the key file private,
-  - keys kept when a board is set up again.
-- **Existing team test:** `tools/test_sn_calls.c` still passes.
-- **Builds:** `anchor_nrf` (Pro Micro, Argon), `wearable_voice` (PCB, Pro Micro) and
-  `safenet_esp` (DevKit, Argon) all build. ESP-IDF 5.4 was used here; the team
-  normally uses 6.x.
+- **`tools/provision/test/test_provision.py`**: runs the whole totem flow against
+  fake boards on pseudo-terminals, which answer through the same C parser
+  (`common/sn_prov`). It covers one root per company, the ESP32 image being its
+  role, IDs kept or reassigned, a different private key per wearable, and keys
+  kept when a board is set up again.
+- **Parser:** `common/tests/run.sh` (39 checks).
 - **Not yet run on real boards.**
 
 ## Firmware folder
 
 `firmware/` (not in git) holds the standard images and `manifest.json`:
 `anchor_promicro.uf2`, `anchor_argon.uf2`, `wearable_promicro.uf2`,
-`wearable_pcb.hex`, `esp32/` (DevKit) and `esp32_argon/` (Argon, flashed through
-the nRF with LE_Audio's `samples/argon_esp_bridge`). They are built from this
-commit with no `-D` IDs, so every board starts out as "not provisioned".
+`wearable_pcb.hex` (safenet-anchor `nrf/`, safenet-wearable `app/`),
+`esp32_root/` (safenet-root), `esp32_anchor/` (safenet-anchor `esp/`, DevKit) and
+`esp32_argon/` (safenet-anchor `esp/` with `argon.defaults`, flashed through the
+nRF with safenet-anchor's `tools/argon_esp_bridge`). Each ESP32 folder is an
+`idf.py build` directory (`flash_args` and the `.bin` files). Build them with no
+`-D` IDs, so every board starts out as "not provisioned".
 
 ## Not covered
 

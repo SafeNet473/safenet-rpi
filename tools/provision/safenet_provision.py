@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """SafeNet setup on the totem (Raspberry Pi): one firmware per board type, IDs set here.
 
-Gives each board its identity over USB (protocol: sn_prov/sn_prov_proto.h):
+Gives each board its identity over USB (protocol: common/sn_prov/sn_prov_proto.h):
 
   * the customer's company ID (chosen once with `init`): the manufacturer ID in
     the wearable's advertisement and the anchors' filter, and part of the mesh
@@ -276,12 +276,14 @@ def image_for(fw_dir: Path, role: str, board: str):
     return fw_dir / name if name else None
 
 
-def flash_esp32(port: str, fw_dir: Path) -> bool:
-    args = fw_dir / "esp32" / "flash_args"
+def flash_esp32(port: str, fw_dir: Path, role: str) -> bool:
+    """The root and the anchors run different ESP32 images (safenet-root,
+    safenet-anchor/esp): firmware/esp32_root/ or firmware/esp32_anchor/."""
+    args = fw_dir / f"esp32_{role}" / "flash_args"
     if not args.exists():
-        say(f"  no ESP32 image in {args.parent}")
+        say(f"  no ESP32 {role} image in {args.parent}")
         return False
-    say("  flashing the ESP32 (about 30 s)...")
+    say(f"  flashing the ESP32 {role} image (about 30 s)...")
     r = subprocess.run([sys.executable, "-m", "esptool", "--chip", "esp32", "-p", port,
                         "-b", "115200", "write_flash", "@flash_args"], cwd=args.parent)
     return r.returncode == 0
@@ -405,6 +407,25 @@ def matches(info: dict, company: int, kind: str, role: str, dev_id: int, want_ke
     return ok and int(info.get("id", 0)) == dev_id and (info.get("key") == "1" or not want_key)
 
 
+def esp32_role(known, reg: Registry, args, uid: str = None) -> str:
+    """Root or anchor for this ESP32: as recorded, as asked, or the first one
+    of a company is offered as its root. Only one root per company."""
+    root = reg.root()
+    if known:
+        role = known["role"]
+    elif args.role in ("root", "anchor"):
+        role = args.role
+    elif root is None:
+        role = ask("  this company has no root yet. Is this the root (the ESP32 on the Pi)?",
+                   ["root", "anchor"], "root", args.yes)
+    else:
+        role = "anchor"
+    if role == "root" and root and root["uid"] != uid:
+        say(f"  there is already a root ({root['uid']}); this one becomes an anchor")
+        role = "anchor"
+    return role
+
+
 def provision(port: str, hint: str, reg: Registry, keys: Keys, fw_dir: Path, args) -> bool:
     say(f"\n== {port} ({hint})")
     try:
@@ -417,9 +438,10 @@ def provision(port: str, hint: str, reg: Registry, keys: Keys, fw_dir: Path, arg
     if info is None:
         say("  no reply to SN? (blank board, or firmware from before provisioning)")
         if hint == "esp32":
-            if ask("  flash the standard ESP32 firmware?", ["y", "n"], "y", args.yes) == "n":
+            role = esp32_role(None, reg, args)
+            if ask(f"  flash the ESP32 {role} firmware?", ["y", "n"], "y", args.yes) == "n":
                 return False
-            if not flash_esp32(port, fw_dir):
+            if not flash_esp32(port, fw_dir, role):
                 return False
         elif hint == "nrf":
             role = args.role or ask("  anchor or wearable?", ["anchor", "wearable"])
@@ -439,7 +461,7 @@ def provision(port: str, hint: str, reg: Registry, keys: Keys, fw_dir: Path, arg
         kind, board = info.get("kind"), info.get("board", "")
         if kind == "esp32":
             dev.close()
-            flash_esp32(port, fw_dir)
+            flash_esp32(port, fw_dir, info.get("role"))
         elif board == "safenet_wearable":
             dev.close()
             flash_pcb_jlink(image_for(fw_dir, info.get("role"), board))
@@ -457,19 +479,18 @@ def provision(port: str, hint: str, reg: Registry, keys: Keys, fw_dir: Path, arg
     known = reg.find(uid, kind)
     key_hex = None
     if kind == "esp32":
-        root = reg.root()
-        if known:
-            role = known["role"]
-        elif args.role in ("root", "anchor"):
-            role = args.role
-        elif root is None:
-            role = ask("  this company has no root yet. Is this the root (the ESP32 on the Pi)?",
-                       ["root", "anchor"], "root", args.yes)
-        else:
-            role = "anchor"
-        if role == "root" and root and root["uid"] != uid:
-            say(f"  there is already a root ({root['uid']}); this one becomes an anchor")
-            role = "anchor"
+        role = esp32_role(known, reg, args, uid)
+        if info.get("role") != role:
+            # The image is the role: a root needs the root image.
+            say(f"  this ESP32 runs the {info.get('role')} image; it needs the {role} image")
+            if ask(f"  flash the ESP32 {role} firmware?", ["y", "n"], "y", args.yes) == "n":
+                return False
+            if not flash_esp32(port, fw_dir, role):
+                return False
+            info = wait_back(port, kind)
+            if info is None:
+                say("  still no reply after flashing; check the board and try again")
+                return False
         cmd, dev_id = f"SN SET company=0x{reg.company:04X} role={role}", 0
     else:
         role = info["role"]

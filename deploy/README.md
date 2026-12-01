@@ -51,7 +51,7 @@ On an iPhone hotspot, turn on **Maximize Compatibility** so the Pi can join.
 Either clone it on the Pi:
 
 ```bash
-git clone https://github.com/<org>/<repo>.git ~/safenet
+git clone --recurse-submodules git@github.com:SafeNet473/safenet-rpi.git ~/safenet
 ```
 
 or copy just these files from the laptop (PowerShell, in the repo folder):

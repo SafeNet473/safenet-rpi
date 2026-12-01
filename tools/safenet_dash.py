@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """SafeNet walk-test dashboard.
 
-Reads the root ESP's console (safenet_esp, role ROOT) and serves a live page:
+Reads the root ESP's console (safenet-root) and serves a live page:
 where each wearable is, the health of every anchor's mesh link, and every
 message the root receives. Open it in a browser on this PC, or on a phone on
 the same network.

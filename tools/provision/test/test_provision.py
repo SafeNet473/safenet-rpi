@@ -17,9 +17,9 @@ import safenet_provision as sp  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp())
 FAKE = TMP / "fake_board"
-subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(REPO / "sn_prov"),
+subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(REPO / "common" / "sn_prov"),
                 "-o", str(FAKE), str(HERE / "fake_board.c"),
-                str(REPO / "sn_prov" / "sn_prov_parse.c")], check=True)
+                str(REPO / "common" / "sn_prov" / "sn_prov_parse.c")], check=True)
 procs = []
 
 
@@ -51,12 +51,23 @@ check(run("init", "--company", "0xFFFE") == 1, "the bench company 0xFFFE is refu
 check(run("init", "--company", "0x1234", "--name", "Test House") == 0, "init company 0x1234")
 check(run("init", "--company", "7") == 1, "a second init needs --force")
 
-root = board("esp32", "root")
+root = board("esp32", "root", fake_esp_image="root")
 check(run("run", "--port", root, "--yes") == 0, "first ESP32 set up")
 check(sp.query_port(root, "esp32").get("role") == "root", "it became the root")
 esp2 = board("esp32", "esp2", fake_uid="aabbccddeeff")
 check(run("run", "--port", esp2, "--yes") == 0, "second ESP32 set up")
 check(sp.query_port(esp2, "esp32").get("role") == "anchor", "the second ESP32 is an anchor")
+# The image is the role: an anchor image refuses to become the root, and with
+# no root image to flash the tool stops instead of setting it up as root.
+esp3 = board("esp32", "esp3", fake_uid="cccccccccccc")
+dev, _ = sp.open_any(esp3, "esp32")
+check((dev.command("SN SET company=0x1234 role=root") or "").startswith("SN-ERR"),
+      "an anchor-image ESP32 refuses role=root")
+dev.close()
+os.rename(reg_path, str(reg_path) + ".bak")
+check(run("init", "--company", "0x4321", "--name", "Other House") == 0, "init a second company")
+check(run("run", "--port", esp3, "--yes") != 0, "no root image: the anchor image isn't made a root")
+os.replace(str(reg_path) + ".bak", reg_path)
 
 # An Argon anchor built as ID 3 keeps ID 3; a Pro Micro anchor built as 1 keeps 1.
 argon = board("anchor", "argon", fake_id=3, fake_board="particle_argon", fake_uid="aaaa000000000003")

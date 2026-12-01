@@ -11,7 +11,7 @@
 
 #include "sn_prov_proto.h"
 
-static int role, site, dev_id, fd, has_key;
+static int role, site, dev_id, fd, has_key, esp_image;
 static const char *state;
 
 static void out(const char *s) { (void)!write(fd, s, strlen(s)); }
@@ -51,6 +51,9 @@ int main(int argc, char **argv)
 	state = argv[2];
 	fd = atoi(argv[3]);
 	role = base_role;
+	/* ESP32: root and anchor are different images. */
+	esp_image = getenv("FAKE_ESP_IMAGE") && !strcmp(getenv("FAKE_ESP_IMAGE"), "root")
+		    ? SN_ROLE_ROOT : SN_ROLE_ANCHOR;
 	load();
 
 	while (read(fd, &ch, 1) == 1) {
@@ -77,9 +80,10 @@ int main(int argc, char **argv)
 			break;
 		case SN_CMD_QUERY:
 			if (base_role == SN_ROLE_ROOT) {
+				/* An ESP32 reports its image's role (FAKE_ESP_IMAGE). */
 				snprintf(b, sizeof(b),
 					 "SN-PROV v=2 kind=esp32 role=%s company=0x%04x id=0 key=0 prov=%d fw=%s board=esp32 uid=%s\r\n",
-					 site ? sn_prov_role_name(role) : "anchor", site, site != 0, SN_FW_VERSION,
+					 sn_prov_role_name(esp_image), site, site != 0, SN_FW_VERSION,
 					 getenv("FAKE_UID") ? getenv("FAKE_UID") : "b03fd3519ce0");
 			} else {
 				snprintf(b, sizeof(b),
@@ -100,6 +104,9 @@ int main(int argc, char **argv)
 			break;
 		case SN_CMD_SET: {
 			why = sn_prov_check_set(&c, base_role);
+			if (!why && base_role == SN_ROLE_ROOT && c.role != esp_image) {
+				why = "this ESP32 runs the other image"; /* as sn_prov_esp.c */
+			}
 			if (why) {
 				snprintf(b, sizeof(b), "SN-ERR %s\r\n", why);
 				out(b);
