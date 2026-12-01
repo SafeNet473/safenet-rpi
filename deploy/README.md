@@ -246,6 +246,55 @@ Settings you may want to change in `/etc/safenet/safenet.env`:
 `SN_SILENT_PUSH_S` (120 s before the root-silent push, 0 = off),
 `SN_NOT_WORN_S` (30 s off the skin before the "Not worn" flag).
 
+## Part 4: Relay phone over the internet
+
+The Android relay app (SafeNet473/android-app) hears the wearable when the
+wearer is away from the anchors, and POSTs its alerts to the dashboard from
+anywhere (mobile data too) through a Cloudflare tunnel:
+
+    phone --https--> Cloudflare --tunnel--> cloudflared on the Pi --http--> 127.0.0.1:8080/phone/<token>
+
+The Pi only dials out, so the campus network and its changing IP don't matter.
+
+1. **Tunnel** (Cloudflare dashboard, Zero Trust → Networks → Tunnels): one
+   cloudflared tunnel, installed on the Pi with `sudo cloudflared service install <token>`.
+   Its single public route is the hostname (e.g. `safenet.<domain>`) with
+   **path `^/phone/`** and **service `http://127.0.0.1:8080`**.
+   - `http`, not `https`: the dashboard speaks plain HTTP. Cloudflare does the HTTPS.
+   - `127.0.0.1`, not `localhost`: `localhost` resolves to `::1`, and the dashboard
+     listens on IPv4 only. Either mistake gives a 502.
+   - The path rule keeps the rest of the page (`/`, `/state`, `/ack`, `/call`)
+     off the internet: it has no login.
+2. **Token** (on the Pi, in your own terminal):
+   `mkdir -p ~/.config/safenet && (umask 077; openssl rand -hex 24 > ~/.config/safenet/phone-token)`.
+   The dashboard reads it on every request; no file = the path is off.
+3. **App:** webhook `https://safenet.<domain>/phone/<token>`, company ID `FFFE` for
+   bench builds. **Test alert** should log "Relay phone test for Wearable N: OK".
+4. **Check:** `curl -X POST https://safenet.<domain>/phone/wrong` gets the
+   dashboard's 404 page, and `https://safenet.<domain>/state` gets Cloudflare's 404.
+
+What the dashboard does with phone reports: see "Relay phone" and "Cancel" at
+the top of `tools/safenet_dash.py`. Tests: `python3 tools/test_dash_phone.py`.
+
+### TODO (found in the walk test, 2026-12-01)
+
+- [ ] **The phone sends no location.** No report carried lat/lon.
+  `AlertSender.lastLocation()` uses `getLastKnownLocation`, which returns nothing
+  to a background app unless location is set to "Allow all the time" (Android 12+).
+  Fix in the app: ask for background location, or get a fresh position when
+  sending (`getCurrentLocation`, ~10 s timeout) and POST it as a follow-up.
+- [ ] **Acknowledge doesn't stop the root's voice call.** Acknowledging during the
+  root's 13 s cancel window still lets the call go live (alert #3: acknowledged
+  13:19:42, live 13:19:49). Decide whether it should; if so, the dashboard
+  sends `end <id>` on acknowledge, as it now does for late anchor reports.
+- [ ] **Firmware: the root can't tell a late event from a new one.** When an
+  anchor first hears a wearable's new event_seq long after it happened (the
+  wearer walked back into range), the root starts a call. The dashboard now ends
+  it if the alert was already handled, but the root/anchor could carry the
+  event's age (or the anchor's last-heard gap) instead.
+- [x] ~~A green press appeared as a second "FALL DETECTED" alert~~ (fixed in 6a0488e).
+- [x] ~~A late anchor report of a handled alert started a voice call~~ (fixed in a4c1f3f).
+
 ## Limits
 
 - Open alerts are kept in memory: a restart in the middle of the call rounds
@@ -253,5 +302,6 @@ Settings you may want to change in `/etc/safenet/safenet.env`:
 - A call can't be acknowledged with a key press (Twilio would need to reach the
   Pi from the internet); the dashboard button is the acknowledgement.
 - The page has no login: anyone who can open it can acknowledge. Keep it on
-  the local network; don't port-forward it.
+  the local network; don't port-forward it. Only `/phone/<token>` goes public
+  (Part 4).
 - Twilio trial accounts only call verified numbers and play a trial notice first.
