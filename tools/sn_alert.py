@@ -157,7 +157,9 @@ def alert_text(a):
         what = f"This is a test alert for {who}"
     else:
         what = f"A possible fall was detected for {who}"
-    if a["place"]:
+    if a.get("away"):
+        where = ", away from home, heard by the relay phone"
+    elif a["place"]:
         where = f", near {a['place']}" if a["located"] else f", probably near {a['place']}"
     else:
         where = ", location unknown"
@@ -229,7 +231,7 @@ class Alerter:
             except Exception as e:
                 self.log("bad", f"Alert #{n}: push failed: {e}")
 
-        if cfg.voice_wait > 0:
+        if cfg.voice_wait > 0 and not a.get("away"):  # no anchor hears it: no voice call
             v = self._voice(n, a["w"], t_alert)
             if v in ("answered", "cancelled", "acked"):
                 self.log("call", f"Alert #{n}: voice call {v}, no announcement calls")

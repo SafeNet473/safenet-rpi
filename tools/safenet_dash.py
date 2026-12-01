@@ -34,6 +34,18 @@ and the charger state, and the log gets a line when it goes low on battery,
 when charging starts or finishes, and on a charger fault. The level comes
 from the voltage, so it reads high while charging.
 
+Relay phone: the Android relay app (SafeNet473/android-app) POSTs falls, SOS
+and cancels it hears to /phone/<token>, with the token from
+~/.config/safenet/phone-token ($SN_PHONE_TOKEN_FILE); no file = the path is off,
+and a wrong token gets a 404. They join the root's alerts on (wearable,
+event_seq), so a fall heard by both rings once. Only that path is meant to be
+reachable from the internet (on the Pi, a Cloudflare tunnel with a ^/phone/
+path rule): the rest of this server has no login.
+
+Cancel: a green press (ALERT kind=CANCEL, or the phone's "cancel") closes the
+wearable's newest open FALL / SOS, which stops its calls, instead of opening an
+alert of its own.
+
 Everything the root prints is also saved to logs/raw/walk_<date>.log with
 the PC's wall-clock time, for the write-up.
 
@@ -47,6 +59,7 @@ Health rules (anchors send a HELLO every 3 s):
 import argparse
 import collections
 import glob
+import hmac
 import json
 import os
 import re
@@ -66,6 +79,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(HERE, "..", "logs", "raw")
 NAMES_PATH = os.path.join(HERE, "..", "safenet_names.json")
 MAC_RE = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
+# The relay phone's webhook is /phone/<token>; the token is read from this file
+# on each request, so it can be added or changed without a restart. No file =
+# the path is off.
+PHONE_TOKEN_PATH = os.environ.get("SN_PHONE_TOKEN_FILE") or os.path.expanduser("~/.config/safenet/phone-token")
+PHONE_KINDS = {"FALL", "SOS", "CANCEL"}
 
 # Anchor ESPs from the board inventory; HELLO/ATTACH lines override this.
 KNOWN = {
@@ -154,6 +172,54 @@ class State:
         self.names = load_names(names_path)
         self.on_alert = None  # called with the alert's n, under self.lock: must not block
         self.notify = ""      # sn_alert.Config.summary(), shown on the page
+        self.cancels = set()  # (w, seq) of green presses already handled
+
+    def wearer_event(self, w, seq, kind, source, extra=None):
+        """A wearable's new event_seq, from the root (ALERT, once per relaying
+        anchor) or the phone relay. Call under self.lock. w and seq are strings,
+        as the root's lines give them. FALL / SOS become one alert per (w, seq),
+        whoever reports it first; extra (anchor, rssi, phone fields) is merged in.
+        CANCEL is the wearer's green press: it closes their newest open FALL / SOS
+        instead of opening an alert of its own. Returns the alert, or None."""
+        now = time.time()
+        extra = extra or {}
+        if kind == "CANCEL":
+            if (w, seq) in self.cancels:
+                return None
+            self.cancels.add((w, seq))
+            # The newest open alert of this wearable from before the press
+            # (event_seq is 16 bits and wraps).
+            hit = next((x for x in reversed(self.alerts)
+                        if x["w"] == w and not x["acked"]
+                        and 0 < (int(seq) - int(x["seq"])) % 65536 < 1000), None)
+            if hit:
+                hit.update(acked=now, cancelled=True)
+                self.event("root", f"{hit['kind']} of Wearable {w} cancelled by the wearer "
+                                   f"(green, via {source})")
+            else:
+                self.event("msg", f"Wearable {w} pressed green (via {source}): no open alert")
+            return hit
+        for x in self.alerts:
+            if x["w"] == w and x["seq"] == seq:
+                for k, v in extra.items():
+                    if x.get(k) is None:
+                        x[k] = v
+                if source not in x["sources"]:
+                    x["sources"].append(source)
+                    self.event("msg", f"{x['kind']} of Wearable {w} also reported via {source}")
+                return x
+        x = {"n": len(self.alerts) + 1, "w": w, "seq": seq, "kind": kind, "anchor": None,
+             "rssi": None, "wall": now, "acked": None, "sources": [source]}
+        x.update(extra)
+        self.alerts.append(x)
+        if source == "phone":
+            self.event("bad", f"{kind}: Wearable {w}, reported by the relay phone"
+                              + (" (map link on the page)" if "lat" in x else " (no location)"))
+        else:
+            self.event("bad", f"{kind}: Wearable {w}, locating…")
+        if self.on_alert:
+            self.on_alert(x["n"])
+        return x
 
     def command(self, line):
         """Type one line on the root console. False if the root isn't connected."""
@@ -193,7 +259,9 @@ class State:
             x = self.alerts[n - 1]
             return {"kind": x["kind"], "located": bool(x.get("located")), "w": x["w"],
                     "acked": bool(x["acked"]), "place": self.place(x["anchor"]),
-                    "who": self.names["wearables"].get(x["w"], f"wearable {x['w']}")}
+                    "who": self.names["wearables"].get(x["w"], f"wearable {x['w']}"),
+                    # Only the relay phone heard it: the wearer is away from the anchors.
+                    "away": x["anchor"] is None and "phone" in x["sources"]}
 
     def anchor(self, mac):
         a = self.anchors.get(mac)
@@ -331,19 +399,16 @@ class State:
                 self.event("dup", "Duplicate dropped: " + m["rest"])
             elif kind == "ALERT":
                 # Every anchor in range relays the same fall; (w, seq) is the fall.
-                if any(x["w"] == kv["w"] and x["seq"] == kv["seq"] for x in self.alerts):
-                    return
                 aid = int(kv["a"])
-                self.alerts.append({"n": len(self.alerts) + 1, "w": kv["w"], "seq": kv["seq"],
-                                    "anchor": aid, "kind": kv.get("kind", "FALL"),
-                                    "rssi": kv.get("rssi"), "wall": now, "acked": None})
-                w = self.wearables.setdefault(kv["w"], {"moves": 0})
-                w.setdefault("state", "attached")
-                w.setdefault("anchor", aid)
-                w["since"] = now
-                self.event("bad", f"{kv.get('kind', 'FALL')}: Wearable {kv['w']}, locating…")
-                if self.on_alert:
-                    self.on_alert(len(self.alerts))
+                fresh = not any(x["w"] == kv["w"] and x["seq"] == kv["seq"] for x in self.alerts)
+                ekind = kv.get("kind", "FALL")
+                self.wearer_event(kv["w"], kv["seq"], ekind, "anchors",
+                                  {"anchor": aid, "rssi": kv.get("rssi")})
+                if fresh and ekind != "CANCEL":
+                    w = self.wearables.setdefault(kv["w"], {"moves": 0})
+                    w.setdefault("state", "attached")
+                    w.setdefault("anchor", aid)
+                    w["since"] = now
             elif kind == "ALERTAT":
                 # The root's verdict on where it happened; the first ALERT is only mesh timing.
                 aid = int(kv["a"])
@@ -663,20 +728,23 @@ $('wear').onclick=async e=>{const b=e.target.closest('button');if(!b)return;
  const path=b.dataset.call?'call/'+b.dataset.call:b.dataset.end?'end/'+b.dataset.end:null;if(!path)return;
  b.disabled=true;try{const r=await fetch(path,{method:'POST'});if(!r.ok)alert('Root not connected')}catch(e){}tick()};
 let showing=null;
+// Phone relay alerts carry the phone's last known position (it may be missing or old).
+function phoneWhere(x){if(x.lat==null||x.lon==null)return'';const q=(+x.lat).toFixed(6)+','+(+x.lon).toFixed(6);
+ return` · <a href="https://maps.google.com/?q=${q}" target="_blank" rel="noopener">phone map ±${+x.accuracy_m||'?'} m</a>`}
 function falls(s){
  const open=s.alerts.filter(x=>!x.acked),cur=open[open.length-1];
  if(cur){const mac=(s.anchors.find(a=>a.id===cur.anchor)||{}).mac;
   $('falltitle').textContent=cur.kind==='SOS'?'⚠ SOS BUTTON PRESSED':'⚠ FALL DETECTED';
   $('fallwho').textContent=`${wlabel(cur.w)} · ${cur.kind}`;
-  $('fallloc').textContent=cur.located?label(cur.anchor,mac):'Locating…';
+  $('fallloc').textContent=cur.located?label(cur.anchor,mac):cur.anchor==null&&cur.sources.includes('phone')?'Away from the anchors · heard by the relay phone':'Locating…';
   $('fallage').textContent=`${ago(cur.age)} ago`+(cur.located&&cur.rssi?` · ${cur.rssi} dBm at the anchor`:'');
   $('fallmore').textContent=open.length>1?`+${open.length-1} more unacknowledged`:'';
   $('fall').style.display='flex';showing=cur.n;
   if(Math.floor(cur.age)%3===0)beep(988);
  }else{$('fall').style.display='none';showing=null}
  $('falls').innerHTML=s.alerts.length?s.alerts.slice().reverse().map(x=>{const mac=(s.anchors.find(a=>a.id===x.anchor)||{}).mac;
-  return`<div class="row"><span class="k-fall">${esc(x.kind)} · ${esc(wlabel(x.w))} · ${x.located?esc(label(x.anchor,mac)):'locating…'}</span>
-  <span class="${x.acked?'mut':'k-fall'}">${new Date(x.wall*1000).toLocaleTimeString()} · ${x.acked?'acknowledged':'OPEN'}</span></div>`}).join('')
+  return`<div class="row"><span class="k-fall">${esc(x.kind)} · ${esc(wlabel(x.w))} · ${x.located?esc(label(x.anchor,mac)):x.anchor==null&&x.sources.includes('phone')?'via relay phone':'locating…'}${phoneWhere(x)}</span>
+  <span class="${x.acked?'mut':'k-fall'}">${new Date(x.wall*1000).toLocaleTimeString()} · ${x.cancelled?'cancelled by the wearer':x.acked?'acknowledged':'OPEN'}</span></div>`}).join('')
   :'<span class="mut">No falls.</span>';
 }
 $('fallack').onclick=async()=>{if(showing===null)return;try{await fetch('ack/'+showing,{method:'POST'})}catch(e){}tick()};
@@ -688,6 +756,9 @@ tick();setInterval(tick,700);
 def make_handler(state):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
+            if self.path.startswith("/phone/"):
+                self.post_phone()
+                return
             m = re.fullmatch(r"/(call|end)/(\d+)", self.path)
             if m:
                 ok = state.command(f"{m[1]} {m[2]}")
@@ -709,6 +780,52 @@ def make_handler(state):
                     if x["n"] == int(m[1]) and not x["acked"]:
                         x["acked"] = time.time()
                         state.event("root", f"{x['kind']} of Wearable {x['w']} acknowledged")
+            self.send_response(204)
+            self.end_headers()
+
+        def post_phone(self):
+            """The relay phone app's webhook (android-app, AlertSender.json):
+            {"type": "alert"|"cancel"|"test", "source": "phone", "wearable": 91,
+             "kind": "FALL"|"SOS", "event_seq": 155, "rssi": -70, "battery_pct": 80,
+             "lat": .., "lon": .., "accuracy_m": ..}. For "cancel", kind is the
+            cancelled alert's and event_seq the green press's own. A wrong or
+            missing token gets the same 404 as any unknown path."""
+            try:
+                with open(PHONE_TOKEN_PATH) as f:
+                    token = f.read().strip()
+            except OSError:
+                token = ""
+            given = self.path[len("/phone/"):].split("?", 1)[0]
+            if len(token) < 16 or not hmac.compare_digest(given.encode(), token.encode()):
+                self.send_error(404)
+                return
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+                if not 0 < n <= 4096:
+                    raise ValueError("bad length")
+                d = json.loads(self.rfile.read(n))
+                typ, kind = d["type"], str(d.get("kind", ""))
+                w, seq = int(d["wearable"]), int(d["event_seq"])
+                if typ not in ("alert", "cancel", "test") or not 0 <= w <= 255 \
+                        or not 0 <= seq <= 0xFFFF or kind not in PHONE_KINDS:
+                    raise ValueError("bad field")
+                extra = {"phone_rssi": int(d["rssi"]) if "rssi" in d else None}
+                if "battery_pct" in d:
+                    extra["battery_pct"] = int(d["battery_pct"])
+                if "lat" in d and "lon" in d:
+                    extra.update(lat=float(d["lat"]), lon=float(d["lon"]),
+                                 accuracy_m=int(d.get("accuracy_m", 0)))
+            except (ValueError, KeyError, TypeError):
+                self.send_error(400)
+                return
+            with state.lock:
+                if typ == "test":
+                    state.event("msg", f"Relay phone test for Wearable {w}: OK"
+                                       + (" (with location)" if "lat" in extra else ""))
+                elif typ == "cancel":
+                    state.wearer_event(str(w), str(seq), "CANCEL", "phone")
+                else:
+                    state.wearer_event(str(w), str(seq), kind, "phone", extra)
             self.send_response(204)
             self.end_headers()
 

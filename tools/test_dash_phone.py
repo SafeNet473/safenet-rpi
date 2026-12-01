@@ -1,0 +1,106 @@
+"""Tests for safenet_dash's relay-phone webhook (/phone/<token>) and its shared
+FALL / SOS / CANCEL handling, root and phone together. No hardware needed:
+    python3 tools/test_dash_phone.py"""
+import json, os, sys, tempfile, threading, urllib.request, urllib.error
+T = tempfile.mkdtemp()
+tok = "a" * 48
+open(os.path.join(T, "tok"), "w").write(tok + "\n")
+os.environ["SN_PHONE_TOKEN_FILE"] = os.path.join(T, "tok")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import safenet_dash as d, sn_alert
+from http.server import ThreadingHTTPServer
+
+st = d.State("/dev/null", os.path.join(T, "names.json"))
+fired = []
+st.on_alert = fired.append
+srv = ThreadingHTTPServer(("127.0.0.1", 0), d.make_handler(st))
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+def post(path, body):
+    data = body if isinstance(body, bytes) else json.dumps(body).encode()
+    r = urllib.request.Request(base + path, data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        return urllib.request.urlopen(r, timeout=5).status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+def phone(typ, w, seq, kind, **kw):
+    return post("/phone/" + tok, dict(type=typ, source="phone", wearable=w, event_seq=seq,
+                                      kind=kind, company="0xFFFE", rssi=-70, **kw))
+
+ok = True
+def check(name, cond):
+    global ok
+    ok &= bool(cond)
+    print(("PASS " if cond else "FAIL ") + name)
+
+# --- auth / validation
+check("wrong token -> 404", post("/phone/" + "b" * 48, {"type": "test"}) == 404)
+check("no token -> 404", post("/phone/", {"type": "test"}) == 404)
+check("bad json -> 400", post("/phone/" + tok, b"{nope") == 400)
+check("bad kind -> 400", phone("alert", 91, 5, "PANIC") == 400)
+check("wearable out of range -> 400", phone("alert", 300, 5, "FALL") == 400)
+check("too big -> 400", post("/phone/" + tok, b"{" + b" " * 5000 + b"}") == 400)
+check("test -> 204, no alert", phone("test", 91, 5, "FALL") == 204 and not st.alerts and not fired)
+
+# --- root reports the FALL, three anchors relay it; then the phone 13 s later
+for a in (1, 2, 3):
+    st.feed(f"SN t=1.0 ALERT w=91 a={a} seq=155 kind=FALL rssi=-45")
+st.feed("SN t=1.5 ALERTAT w=91 a=2 seq=155 rssi=-44 mac=20:50:0d:17:ff:88")
+check("root fall: one alert, one notify", len(st.alerts) == 1 and fired == [1])
+check("phone duplicate -> 204", phone("alert", 91, 155, "FALL", lat=42.29, lon=-83.71, accuracy_m=12) == 204)
+x = st.alerts[0]
+check("phone dup merged, not re-notified", len(st.alerts) == 1 and fired == [1]
+      and x["sources"] == ["anchors", "phone"] and x["anchor"] == 2 and x["lat"] == 42.29)
+
+# --- root CANCEL (the bug: used to open a second "FALL" alert)
+for a in (1, 2):
+    st.feed("SN t=2.0 ALERT w=91 a=%d seq=156 kind=CANCEL rssi=-72" % a)
+check("root cancel closes the fall, no new alert", len(st.alerts) == 1 and x["acked"] and x.get("cancelled")
+      and fired == [1])
+
+# --- phone-only SOS (wearer away), then phone cancel
+check("phone SOS -> 204", phone("alert", 91, 157, "SOS", battery_pct=55) == 204)
+y = st.alerts[-1]
+check("phone-only alert opened and notified", len(st.alerts) == 2 and fired == [1, 2]
+      and y["anchor"] is None and y["sources"] == ["phone"] and "lat" not in y)
+v = st.alert_view(2)
+check("call text says away", v["away"] and "away from home" in sn_alert.alert_text(v))
+check("root call text unchanged", "near Anchor 2" in sn_alert.alert_text(st.alert_view(1)))
+check("phone cancel -> 204", phone("cancel", 91, 158, "SOS") == 204)
+check("phone cancel closes it", y["acked"] and y.get("cancelled") and len(st.alerts) == 2)
+
+# --- root arrives after the phone for a new fall: anchor info fills in
+phone("alert", 92, 7, "FALL")
+st.feed("SN t=9.0 ALERT w=92 a=3 seq=7 kind=FALL rssi=-60")
+z = st.alerts[-1]
+check("root after phone fills anchor", len(st.alerts) == 3 and z["anchor"] == 3 and z["rssi"] == "-60"
+      and z["sources"] == ["phone", "anchors"] and fired == [1, 2, 3])
+check("away cleared once anchors heard it", not st.alert_view(3)["away"])
+
+# --- cancel for another wearable / stale cancel doesn't touch open alerts
+phone("cancel", 93, 1, "FALL")
+check("cancel of other wearable leaves 92 open", not z["acked"])
+st.feed("SN t=9.5 ALERT w=92 a=3 seq=6 kind=CANCEL rssi=-60")
+check("older cancel (seq before the fall) leaves it open", not z["acked"])
+st.feed("SN t=9.6 ALERT w=92 a=3 seq=8 kind=CANCEL rssi=-60")
+check("newer cancel closes it", z["acked"] and z.get("cancelled"))
+
+# --- seq wrap
+st.feed("SN t=10 ALERT w=94 a=1 seq=65535 kind=FALL rssi=-50")
+st.feed("SN t=11 ALERT w=94 a=1 seq=0 kind=CANCEL rssi=-50")
+check("cancel across the 16-bit wrap", st.alerts[-1]["acked"])
+
+# --- state JSON serialises and the page has the new bits
+s = json.loads(urllib.request.urlopen(base + "/state").read())
+check("/state ok", len(s["alerts"]) == 4)
+page = urllib.request.urlopen(base + "/").read().decode()
+check("page has phoneWhere", "phoneWhere" in page and "cancelled by the wearer" in page)
+
+# --- missing token file turns the path off
+os.remove(os.path.join(T, "tok"))
+check("no token file -> 404", phone("test", 91, 1, "FALL") == 404)
+print("ALL PASS" if ok else "SOME FAILED")
+sys.exit(0 if ok else 1)
