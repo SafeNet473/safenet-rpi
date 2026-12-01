@@ -14,8 +14,11 @@ pacat, and liblc3 built as a shared library (--lc3), for example:
   gcc -O2 -fPIC -shared -I$LC3/include $LC3/src/*.c -lm -o liblc3.so
 where LC3 is ncs/v3.4.1/modules/lib/liblc3.
 
-The key is the development placeholder (CONFIG_CIS_DEV_KEY): calls are not
-private. Testing only. No echo cancellation: use headphones or keep the PC's
+Voice keys: each wearable the totem provisioned has its own key, which
+tools/provision/safenet_provision.py stores in --keys (default
+~/.safenet/voice_keys.json, {"<wearable id>": "<32 hex digits>"}). That file is
+re-read at every new call. A wearable not in it uses --key, the development
+placeholder (CONFIG_CIS_DEV_KEY): such calls are not private. No echo cancellation: use headphones or keep the PC's
 speaker away from the wearable's mic.
 
   python3 tools/sn_pc_call.py --port /dev/ttyUSB2 --lc3 /path/to/liblc3.so
@@ -300,6 +303,8 @@ class Call:
         self.port = args.port
         self.fd = open_serial(args.port, args.baud)
         self.lc3 = Lc3(args.lc3)
+        self.default_key, self.keys_path = args.key, args.keys
+        self.key_wearable = None
         self.crypto = Crypto(args.key)
         self.stream_id, self.wearable_id = None, None
         self.live = False
@@ -368,6 +373,8 @@ class Call:
                     if stream != self.stream_id or self.live_since is None:
                         # A new call. LIVE again after REPAIRING keeps its start time.
                         self.live_since, self.hung_up = time.monotonic(), False
+                    if stream != self.stream_id:
+                        self.use_key(wearable)
                     self.stream_id, self.wearable_id, self.live = stream, wearable, True
                     self.next_up = None
                     if self.sip and self.dialing != stream:
@@ -385,9 +392,31 @@ class Call:
                 return
             with self.lock:
                 if self.stream_id is None:  # root started before us: join in
+                    self.use_key(dest)
                     self.stream_id, self.wearable_id, self.live = stream, dest, True
             for i in range(n):
                 self.play(first + i, payload[VDATA.size + i * flen:VDATA.size + (i + 1) * flen])
+
+    def use_key(self, wearable):
+        """Voice key for this wearable: its provisioned one, else --key. Called
+        with the lock held, at the start of each call."""
+        key, where = self.default_key, "--key (development placeholder)"
+        try:
+            with open(os.path.expanduser(self.keys_path)) as f:
+                k = json.load(f).get(str(wearable))
+            if k:
+                key, where = k, "provisioned"
+        except (OSError, ValueError):
+            pass
+        try:
+            self.crypto = Crypto(key)
+        except ValueError:
+            print(f"bad voice key for wearable {wearable} in {self.keys_path}; using --key",
+                  flush=True)
+            self.crypto = Crypto(self.default_key)
+            where = "--key"
+        self.key_wearable = wearable
+        print(f"voice key for wearable {wearable}: {where}", flush=True)
 
     def play(self, num, frame):
         if self.next_up is not None:
@@ -614,7 +643,10 @@ def main():
     ap.add_argument("--port", default="/dev/ttyUSB2", help="USB-serial adapter on the root's UART1")
     ap.add_argument("--baud", type=int, default=921600, help="must match CONFIG_SN_PI_UART_BAUD")
     ap.add_argument("--lc3", required=True, help="path to liblc3.so")
-    ap.add_argument("--key", default=DEV_KEY, help="AES-128 voice key, 32 hex digits")
+    ap.add_argument("--key", default=DEV_KEY,
+                    help="AES-128 voice key, 32 hex digits, for wearables not in --keys")
+    ap.add_argument("--keys", default="~/.safenet/voice_keys.json",
+                    help="per-wearable voice keys written by the totem's provisioning tool")
     ap.add_argument("--tone", action="store_true",
                     help="send a 440 Hz tone (1 s on, 1 s off) instead of the mic")
     ap.add_argument("--mic-gain", type=float, default=0, help="PC mic gain, dB")

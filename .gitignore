@@ -12,3 +12,6 @@ compile_commands.json
 # Dashboard room/wearable names, written on the Pi
 safenet_names.json
 __pycache__/
+
+# Standard images for the totem (tools/provision): built, not committed.
+tools/provision/firmware/
