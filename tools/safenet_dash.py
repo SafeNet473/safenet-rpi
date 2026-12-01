@@ -173,6 +173,8 @@ class State:
         self.on_alert = None  # called with the alert's n, under self.lock: must not block
         self.notify = ""      # sn_alert.Config.summary(), shown on the page
         self.cancels = set()  # (w, seq) of green presses already handled
+        self.last_cancel = {}       # w -> time a green press last closed one of its alerts
+        self.last_call_cancel = {}  # w -> time CALL CANCELLED last closed one
 
     def wearer_event(self, w, seq, kind, source, extra=None):
         """A wearable's new event_seq, from the root (ALERT, once per relaying
@@ -187,6 +189,8 @@ class State:
             if (w, seq) in self.cancels:
                 return None
             self.cancels.add((w, seq))
+            if now - self.last_call_cancel.get(w, 0.0) < self.CANCEL_SAME_PRESS_S:
+                return None  # this press already closed an alert via CALL CANCELLED
             # The newest open alert of this wearable from before the press
             # (event_seq is 16 bits and wraps).
             hit = next((x for x in reversed(self.alerts)
@@ -194,6 +198,7 @@ class State:
                         and 0 < (int(seq) - int(x["seq"])) % 65536 < 1000), None)
             if hit:
                 hit.update(acked=now, cancelled=True)
+                self.last_cancel[w] = now
                 self.event("root", f"{hit['kind']} of Wearable {w} cancelled by the wearer "
                                    f"(green, via {source})")
             else:
@@ -231,6 +236,27 @@ class State:
         if self.on_alert:
             self.on_alert(x["n"])
         return x
+
+    # One green press reaches us as ALERT kind=CANCEL (with a seq) and as
+    # CALL CANCELLED (without one). Within this many seconds of each other they
+    # are the same press, and only the first closes an alert. ALERT lines alone
+    # need no window: their (w, seq) tells presses apart.
+    CANCEL_SAME_PRESS_S = 5.0
+
+    def call_cancelled(self, w):
+        """CALL CANCELLED: the root's call ended on the wearer's green press. It
+        carries no seq, so it closes the wearer's newest open alert, unless the
+        ALERT kind=CANCEL line of the same press already did. This covers a lost
+        ALERT line. Call under self.lock."""
+        now = time.time()
+        if now - self.last_cancel.get(w, 0.0) < self.CANCEL_SAME_PRESS_S:
+            return None
+        hit = next((x for x in reversed(self.alerts) if x["w"] == w and not x["acked"]), None)
+        if hit:
+            hit.update(acked=now, cancelled=True)
+            self.last_cancel[w] = self.last_call_cancel[w] = now
+            self.event("root", f"{hit['kind']} of Wearable {w} cancelled by the wearer (call cancelled)")
+        return hit
 
     def command(self, line):
         """Type one line on the root console. False if the root isn't connected."""
@@ -410,6 +436,8 @@ class State:
                 self.event("dup", "Duplicate dropped: " + m["rest"])
             elif kind == "ALERT":
                 # Every anchor in range relays the same fall; (w, seq) is the fall.
+                if kv.get("kind") == "?":
+                    return  # a kind this dashboard does not know: nothing to alert on
                 aid = int(kv["a"])
                 fresh = not any(x["w"] == kv["w"] and x["seq"] == kv["seq"] for x in self.alerts)
                 ekind = kv.get("kind", "FALL")
@@ -440,6 +468,8 @@ class State:
                 self.event("bad" if phase in ("REPAIRING", "NO_CALL") else "call",
                            f"Call {phase}: Wearable {kv['w']}{where}"
                            + (f" (reason {kv['reason']})" if kv.get("reason", "0") != "0" else ""))
+                if phase == "CANCELLED":
+                    self.call_cancelled(kv["w"])
             elif kind == "CALLSTAT" and "w" in kv:
                 c = self.wearables.get(kv["w"], {}).get("call")
                 if c and c.get("stream") == kv.get("stream"):
