@@ -207,6 +207,17 @@ class State:
                 if source not in x["sources"]:
                     x["sources"].append(source)
                     self.event("msg", f"{x['kind']} of Wearable {w} also reported via {source}")
+                    if source == "anchors" and x["acked"]:
+                        # Heard first by the phone and already handled; the
+                        # wearer has walked back into range, and the root takes
+                        # the event as new and starts a voice call. End it in
+                        # its grace, before the root links to the wearable
+                        # (2026-12-01: a call 36 s after an acknowledged fall).
+                        ok = self.command(f"end {w}")
+                        self.event("call", f"Late anchor report of an already "
+                                           f"{'cancelled' if x.get('cancelled') else 'acknowledged'} "
+                                           f"{x['kind']}: ending the root's call with Wearable {w}"
+                                   if ok else "Root not connected: could not end the late call")
                 return x
         x = {"n": len(self.alerts) + 1, "w": w, "seq": seq, "kind": kind, "anchor": None,
              "rssi": None, "wall": now, "acked": None, "sources": [source]}

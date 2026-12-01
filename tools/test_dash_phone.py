@@ -93,9 +93,33 @@ st.feed("SN t=10 ALERT w=94 a=1 seq=65535 kind=FALL rssi=-50")
 st.feed("SN t=11 ALERT w=94 a=1 seq=0 kind=CANCEL rssi=-50")
 check("cancel across the 16-bit wrap", st.alerts[-1]["acked"])
 
+# --- phone alert handled, then the wearer walks back into range: the anchors'
+#     late report must end the root's call; an unhandled one must not
+r, wfd = os.pipe()
+st.fd = wfd
+phone("alert", 95, 20, "FALL")
+st.alerts[-1]["acked"] = 1.0  # someone pressed Acknowledge
+for a in (1, 2):
+    st.feed(f"SN t=20 ALERT w=95 a={a} seq=20 kind=FALL rssi=-92")
+os.close(wfd); st.fd = None
+sent = os.read(r, 1000).decode(); os.close(r)
+check("late anchor report of acked alert ends the root's call once", sent == "end 95\n")
+r, wfd = os.pipe()
+st.fd = wfd
+phone("alert", 96, 3, "SOS")
+st.feed("SN t=21 ALERT w=96 a=1 seq=3 kind=SOS rssi=-70")
+os.close(wfd); st.fd = None
+os.set_blocking(r, False)
+try:
+    sent = os.read(r, 1000)
+except BlockingIOError:
+    sent = b""
+os.close(r)
+check("late anchor report of an open alert lets the call go ahead", sent == b"")
+
 # --- state JSON serialises and the page has the new bits
 s = json.loads(urllib.request.urlopen(base + "/state").read())
-check("/state ok", len(s["alerts"]) == 4)
+check("/state ok", len(s["alerts"]) == 6)
 page = urllib.request.urlopen(base + "/").read().decode()
 check("page has phoneWhere", "phoneWhere" in page and "cancelled by the wearer" in page)
 
