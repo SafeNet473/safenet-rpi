@@ -36,6 +36,16 @@ else:
 ROLES = ("anchor", "wearable")
 
 
+def node_id(port):
+    """Changes whenever the device node is made again: a board that rebooted
+    (SN SET, SN ERASE, a reflash) between two scans keeps its port name."""
+    try:
+        st = os.stat(port)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_ctime_ns)
+
+
 def nrf_ports():
     """{device: usb serial} of every USB console our nRF images open."""
     return {p.device: p.serial_number or "" for p in list_ports.comports() if sp.classify(p) == "nrf"}
@@ -104,19 +114,27 @@ class Setup:
             time.sleep(self.poll_s)
 
     def scan(self):
-        """One pass: new consoles get probed, unplugged ones are dropped. A board
-        being set up disappears while it reboots: its entry stays."""
+        """One pass: new consoles get probed, unplugged ones are dropped, and one
+        that came back under the same name (it rebooted) is probed again. A
+        board being set up reboots on its own: its entry stays as it is."""
         now = self.ports()
+        nodes = {port: node_id(port) for port in now}
         new = []
         with self.lock:
             for port in list(self.boards):
                 b = self.boards[port]
-                if port not in now and b["state"] not in ("working", "checking"):
+                if b["state"] in ("working", "checking"):
+                    continue
+                if port not in now:
                     del self.boards[port]
+                elif nodes[port] != b.get("node"):
+                    b.update(state="checking", node=nodes[port], steps=[], msg="")
+                    new.append(port)
             for port, serial_no in now.items():
                 if port not in self.boards:
                     self.boards[port] = {"port": port, "usb": serial_no, "state": "checking",
-                                         "since": time.time(), "steps": [], "msg": ""}
+                                         "since": time.time(), "steps": [], "msg": "",
+                                         "node": nodes[port]}
                     new.append(port)
         for port in new:
             threading.Thread(target=self._probe, args=(port, self.settle_s), daemon=True).start()
@@ -219,7 +237,9 @@ class Setup:
                     self.on_done(role, dev_id, name)
                 except Exception as e:
                     step(f"(could not save the name: {e})")
-            self._set(port, state="done", new_id=dev_id, id=dev_id, name=name, prov=True)
+            # Its own reboot made the node again: this is the board we just checked.
+            self._set(port, state="done", new_id=dev_id, id=dev_id, name=name, prov=True,
+                      node=node_id(port))
         else:
             with self.lock:
                 b = self.boards.get(port)
@@ -238,7 +258,8 @@ class Setup:
         if not self.ok:
             return {"ok": False, "why": self.why_off, "site": None, "boards": []}
         with self.lock:
-            boards = [{k: v for k, v in b.items() if k != "info"} for b in self.boards.values()]
+            boards = [{k: v for k, v in b.items() if k not in ("info", "node")}
+                      for b in self.boards.values()]
         return {"ok": True, "site": self.site(), "boards": sorted(boards, key=lambda b: b["since"])}
 
 

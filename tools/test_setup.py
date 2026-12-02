@@ -171,6 +171,22 @@ k96 = json.loads(keys_path.read_text()).get("96", "")
 check("it gets a key the Pi knows (not the unknown one)", b["state"] == "done" and len(k96) == 32
       and k96 != "ab" * 16)
 
+# --- a board that reboots between two scans (SN ERASE, a reflash) is probed again
+dev, _ = sp.open_any(w91, "nrf")
+dev.command("SN ERASE")
+dev.close()
+time.sleep(0.5)
+st.scan()
+check("erased, same node: the card doesn't know yet", wait(w91, ("already",), 2)["state"] == "already")
+os.utime(w91)  # stands in for the node being made again: new ctime
+b = wait(w91, ("ready",))
+check("node made again: probed, ready, keeps 91 (known board)", b["state"] == "ready" and b["new_id"] == 91)
+check("start -> 204", post("/setup/start", {"port": w91})[0] == 204)
+b = wait(w91, ("done", "failed"), 30)
+check("set up again: done", b["state"] == "done")
+check("done survives the next scans", wait(w91, ("ready", "already"), 2)["state"] == "done")
+check("node not in the page's JSON", "node" not in snap()["boards"][0])
+
 # --- a board from another site needs an explicit move
 other = board("anchor", "other", fake_uid="0101010101010101")
 dev, _ = sp.open_any(other, "nrf")
