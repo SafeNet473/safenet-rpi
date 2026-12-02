@@ -1,0 +1,249 @@
+"""Guided setup on the dashboard: plug a new anchor or wearable into the Pi's USB,
+and the dashboard offers to set it up.
+
+The watcher looks for our nRF images' USB consoles (Zephyr's USB VID) as they
+appear, asks each one `SN?` once, and lists it on the page. Pressing "Set up"
+runs the same steps as `provision/safenet_provision.py run` (the board's ID,
+this site's company ID and, for a wearable, a fresh voice key), then checks what
+the board reports after its reboot and records it in ~/.safenet/.
+
+Only nRF boards (anchors' nRF and wearables). ESP32s are left alone: the root's
+port belongs to safenet-mux, and the voice link's FTDI looks like an ESP32 to
+USB. Set those up with the setup tool. A board that doesn't answer SN? runs
+firmware from before provisioning and has to be flashed first.
+
+The site (company ID) comes from ~/.safenet/provisioning.json. Without one the
+page offers to create it with a random company ID; for the team's bench, create
+it with `safenet_provision.py init --bench` instead (0xFFFE, the bench builds').
+"""
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "provision"))
+try:
+    import safenet_provision as sp
+    from serial.tools import list_ports
+except (ImportError, SystemExit) as e:  # pyserial missing: safenet_provision exits
+    sp = None
+    IMPORT_ERROR = str(e) or "pyserial is missing"
+else:
+    IMPORT_ERROR = ""
+
+ROLES = ("anchor", "wearable")
+
+
+def nrf_ports():
+    """{device: usb serial} of every USB console our nRF images open."""
+    return {p.device: p.serial_number or "" for p in list_ports.comports() if sp.classify(p) == "nrf"}
+
+
+class Setup:
+    """Boards on the Pi's USB that can be set up. Every board is a dict:
+       port, state, role, id (what it reports), new_id (what it will get),
+       company, fw, board, uid, msg, steps (the setup's progress lines).
+    States: checking, ready, other (another site's board), already (set up for
+    this site), working, done, failed, no_reply (old firmware), busy (port in
+    use), unsupported (not an anchor or wearable)."""
+
+    def __init__(self, registry=None, keys=None, ports=None, on_done=None, poll_s=1.0,
+                 settle_s=3.0):
+        self.ok = sp is not None
+        self.why_off = IMPORT_ERROR
+        self.lock = threading.Lock()
+        self.boards = {}  # port -> dict
+        if not self.ok:
+            return
+        self.registry_path = registry or sp.DEFAULT_REGISTRY
+        self.keys = sp.Keys(keys or sp.DEFAULT_KEYS)
+        self.ports = ports or nrf_ports
+        self.on_done = on_done  # (role, id, name) after a board is set up
+        self.poll_s, self.settle_s = poll_s, settle_s
+
+    # ------------------------------------------------------------------ registry
+    def registry(self):
+        return sp.Registry.load(self.registry_path)
+
+    def site(self):
+        """{"company": "0xFFFE", "name": ...}, or None before the site exists."""
+        if not self.ok:
+            return None
+        try:
+            reg = self.registry()
+        except (OSError, ValueError):
+            return None
+        if not reg.company:
+            return None
+        return {"company": f"0x{reg.company:04X}", "name": reg.name,
+                "bench": reg.company == sp.BENCH_COMPANY, "boards": len(reg.devices)}
+
+    def create_site(self, name):
+        """First run: a random company ID for this site. False if one exists."""
+        with self.lock:
+            if self.site():
+                return False
+            rc = sp.main(["--registry", str(self.registry_path), "--keys", str(self.keys.path),
+                          "init", "--name", name[:60]])
+        self.recheck_all()
+        return rc == 0
+
+    # ------------------------------------------------------------------ watching
+    def start(self):
+        if self.ok:
+            threading.Thread(target=self._watch, daemon=True, name="sn-setup").start()
+
+    def _watch(self):
+        while True:
+            try:
+                self.scan()
+            except Exception as e:  # never let a USB oddity end the thread
+                print(f"setup watcher: {e}", file=sys.stderr, flush=True)
+            time.sleep(self.poll_s)
+
+    def scan(self):
+        """One pass: new consoles get probed, unplugged ones are dropped. A board
+        being set up disappears while it reboots: its entry stays."""
+        now = self.ports()
+        new = []
+        with self.lock:
+            for port in list(self.boards):
+                b = self.boards[port]
+                if port not in now and b["state"] not in ("working", "checking"):
+                    del self.boards[port]
+            for port, serial_no in now.items():
+                if port not in self.boards:
+                    self.boards[port] = {"port": port, "usb": serial_no, "state": "checking",
+                                         "since": time.time(), "steps": [], "msg": ""}
+                    new.append(port)
+        for port in new:
+            threading.Thread(target=self._probe, args=(port, self.settle_s), daemon=True).start()
+
+    def recheck_all(self):
+        with self.lock:
+            ports = [p for p, b in self.boards.items() if b["state"] not in ("working", "checking")]
+            for p in ports:
+                self.boards[p]["state"] = "checking"
+        for p in ports:
+            threading.Thread(target=self._probe, args=(p, 0), daemon=True).start()
+
+    def _set(self, port, **kv):
+        with self.lock:
+            b = self.boards.get(port)
+            if b is not None:
+                b.update(kv)
+
+    def _probe(self, port, settle):
+        time.sleep(settle)  # let it finish booting: its boot log can crowd out the reply
+        try:
+            info = sp.query_port(port, "nrf", 4.0)
+        except sp.PortBusy as e:
+            self._set(port, state="busy", msg=f"another program has this port open ({e})")
+            return
+        except Exception as e:  # unplugged mid-probe, permissions...
+            self._set(port, state="failed", msg=f"could not open the board: {e}")
+            return
+        if not info:
+            self._set(port, state="no_reply",
+                      msg="it doesn't answer SN?: its firmware is from before guided setup")
+            return
+        self._set(port, **self._classify(info))
+
+    def _classify(self, info):
+        role = info.get("role")
+        out = {"role": role, "id": _int(info.get("id")), "company": info.get("company"),
+               "prov": info.get("prov") == "1", "fw": info.get("fw"), "board": info.get("board"),
+               "uid": info.get("uid"), "info": info, "new_id": None, "msg": ""}
+        if not info.get("uid") or not info.get("board"):
+            return dict(out, state="failed", msg="incomplete reply from the board: try again")
+        if role not in ROLES:
+            return dict(out, state="unsupported", msg=f"a {role} board: use the setup tool")
+        reg = self.registry()
+        if not reg.company:
+            # Its build ID for now: the ID is planned again when it is set up.
+            return dict(out, state="ready", new_id=out["id"], msg="create the site first")
+        if sp.is_set_up(info, reg, self.keys):
+            return dict(out, state="already", new_id=out["id"])
+        try:
+            _, new_id, _, _ = sp.plan_nrf(info, reg, self.keys, new_key=False)
+        except sp.SetupError as e:
+            return dict(out, state="failed", msg=str(e))
+        other = sp.company_of(info)
+        if out["prov"] and other != reg.company:
+            return dict(out, state="other", new_id=new_id,
+                        msg=f"set up for another site (company 0x{other:04X})")
+        return dict(out, state="ready", new_id=new_id)
+
+    # ------------------------------------------------------------------ setting up
+    def start_setup(self, port, name="", move=False):
+        """Returns "" when started, else why not."""
+        with self.lock:
+            b = self.boards.get(port)
+            if b is None:
+                return "that board is gone"
+            if b["state"] == "other" and not move:
+                return "it belongs to another site: confirm moving it"
+            if b["state"] not in ("ready", "other", "failed"):
+                return f"it is {b['state']}"
+            if not b.get("info"):
+                return "check it again first"
+            if not self.site():
+                return "create the site first"
+            b.update(state="working", steps=[], msg="")
+            info = b["info"]
+        threading.Thread(target=self._run, args=(port, info, name.strip()[:40]), daemon=True).start()
+        return ""
+
+    def _run(self, port, info, name):
+        def step(text):
+            with self.lock:
+                b = self.boards.get(port)
+                if b is not None:
+                    b["steps"].append(text.strip())
+        try:
+            reg = self.registry()
+            role, dev_id, key_hex, cmd = sp.plan_nrf(info, reg, self.keys)
+            step(f"Giving it {role} ID {dev_id} and company 0x{reg.company:04X}"
+                 + (", with a new voice key" if role == "wearable" and not self.keys.get(dev_id) else ""))
+            ok = sp.apply_identity(port, "nrf", info, reg, self.keys, role, dev_id, key_hex, cmd,
+                                   log=step)
+        except Exception as e:
+            ok, role, dev_id = False, info.get("role"), None
+            step(f"error: {e}")
+        if ok:
+            step("Checked: the board reports its new identity")
+            if self.on_done:
+                try:
+                    self.on_done(role, dev_id, name)
+                except Exception as e:
+                    step(f"(could not save the name: {e})")
+            self._set(port, state="done", new_id=dev_id, id=dev_id, name=name, prov=True)
+        else:
+            with self.lock:
+                b = self.boards.get(port)
+                last = b["steps"][-1] if b and b["steps"] else "setup failed"
+            self._set(port, state="failed", msg=last)
+
+    def retry(self, port):
+        with self.lock:
+            b = self.boards.get(port)
+            if b is None or b["state"] in ("working", "checking"):
+                return
+            b["state"] = "checking"
+        threading.Thread(target=self._probe, args=(port, 0), daemon=True).start()
+
+    def snapshot(self):
+        if not self.ok:
+            return {"ok": False, "why": self.why_off, "site": None, "boards": []}
+        with self.lock:
+            boards = [{k: v for k, v in b.items() if k != "info"} for b in self.boards.values()]
+        return {"ok": True, "site": self.site(), "boards": sorted(boards, key=lambda b: b["since"])}
+
+
+def _int(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None

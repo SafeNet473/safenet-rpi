@@ -46,6 +46,13 @@ Cancel: a green press (ALERT kind=CANCEL, or the phone's "cancel") closes the
 wearable's newest open FALL / SOS, which stops its calls, instead of opening an
 alert of its own.
 
+Guided setup (sn_setup.py): plug a new anchor nRF or wearable into one of the
+Pi's USB ports and the page shows "New wearable ready to set up". Set up gives
+it its ID, this site's company ID and (wearable) a voice key, the same as
+provision/safenet_provision.py; a wearer's name typed there goes into
+safenet_names.json. Needs pyserial; --no-setup turns it off. Like the rest of
+the page it has no login: the Cloudflare tunnel must keep only ^/phone/.
+
 Everything the root prints is also saved to logs/raw/walk_<date>.log with
 the PC's wall-clock time, for the write-up.
 
@@ -74,6 +81,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import sn_alert
+import sn_setup
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(HERE, "..", "logs", "raw")
@@ -173,6 +181,7 @@ class State:
         self.on_alert = None  # called with the alert's n, under self.lock: must not block
         self.notify = ""      # sn_alert.Config.summary(), shown on the page
         self.cancels = set()  # (w, seq) of green presses already handled
+        self.setup = None     # sn_setup.Setup: boards on the Pi's USB to set up
 
     def wearer_event(self, w, seq, kind, source, extra=None):
         """A wearable's new event_seq, from the root (ALERT, once per relaying
@@ -254,6 +263,12 @@ class State:
                 self.names["rooms"][mac] = room
             else:
                 self.names["rooms"].pop(mac, None)
+            save_names(self.names_path, self.names)
+
+    def set_wearer(self, wid, name):
+        with self.lock:
+            if name:
+                self.names["wearables"][str(wid)] = name
             save_names(self.names_path, self.names)
 
     def place(self, aid):
@@ -527,6 +542,11 @@ class State:
                 "low_batt_pct": self.low_batt_pct,
             }
 
+    def snapshot_all(self):
+        s = self.snapshot()
+        s["setup"] = self.setup.snapshot() if self.setup else {"ok": False, "why": "off", "boards": []}
+        return s
+
 
 def reader(state, log, auto_port):
     while True:
@@ -617,6 +637,10 @@ max-width:520px;width:100%;text-align:center;box-shadow:0 10px 40px rgba(0,0,0,.
 .k-call{color:var(--acc);font-weight:600}
 .k-worn{color:var(--warn)}.k-batt{color:var(--acc)}
 .calls{display:flex;gap:8px;margin-top:8px}.calls button{flex:1;padding:8px}
+.setup{border-left:5px solid var(--acc)}.setup.done{border-left-color:var(--ok)}.setup.bad{border-left-color:var(--bad)}
+.setup .big{font-size:20px;font-weight:700;margin:2px 0 6px}.setup .steps{font-size:13px;margin:6px 0 0;padding-left:18px}
+.setup input{width:100%;border:1px solid var(--line);background:transparent;color:var(--fg);border-radius:6px;padding:6px 8px;margin:6px 0;font:inherit}
+.setup .go{width:100%;padding:10px;font-weight:700;background:var(--acc);color:#fff;border:0;border-radius:8px}
 button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;padding:4px 10px;cursor:pointer}
 </style></head><body><main>
 <div class="top"><h1>SafeNet walk test</h1>
@@ -627,6 +651,7 @@ button{font:inherit;border:1px solid var(--line);background:var(--card);color:va
 <div id="falltitle" class="big">⚠ FALL DETECTED</div><div id="fallwho" class="mut"></div><div id="fallloc" class="loc"></div>
 <div id="fallage" class="mut"></div><div id="fallmore" class="mut"></div>
 <button id="fallack">Acknowledge — I'm going</button></div></div>
+<div id="setupwrap" style="display:none"><h2>Set up new boards</h2><div id="setup" class="grid"></div></div>
 <h2>Falls</h2><div id="falls" class="card"></div>
 <h2>Wearables</h2><div id="wear" class="grid"></div>
 <h2>Anchors (mesh health)</h2><div id="anc" class="grid"></div>
@@ -729,7 +754,49 @@ async function tick(){
   <span class="k-${e.kind}">${esc(e.text)}</span></div>`).join('')||'<span class="mut">Nothing yet.</span>';
  if(s.events.length&&s.events[0].kind==='move'&&s.events[0].wall>(window._lm||0)){window._lm=s.events[0].wall;beep(880)}
  falls(s);
+ setup(s.setup||{});
 }
+// Guided setup: boards plugged into the Pi's USB (sn_setup.py).
+let setupTyping=false,snames={};
+function stitle(b){const r=b.role?b.role[0].toUpperCase()+b.role.slice(1):'Board';
+ return{checking:'Checking a new board…',ready:`New ${b.role||'board'} ready to set up`,other:`${r} from another site`,
+  already:`${r} ${b.new_id} is already set up`,working:`Setting up ${b.role} ${b.new_id??''}…`,
+  done:`✓ ${r} ${b.new_id} is set up`,failed:'Setup failed',no_reply:'Board needs new firmware',
+  busy:'Board in use',unsupported:'Not set up here'}[b.state]||b.state}
+function sbody(b,site){const id=b.new_id;let h='';
+ if(b.state==='ready'||b.state==='other'){
+  if(!site)return'<div class="mut">Name this hub first (above).</div>';
+  h+=`<div>It will become <b>${esc(b.role)} ${esc(id)}</b> on this hub.</div>`;
+  if(b.role==='wearable')h+=`<input data-sname="${esc(b.port)}" placeholder="Who will wear it? (optional)" value="${esc(snames[b.port]||'')}">`;
+  if(b.state==='other')h+=`<div class="mut">${esc(b.msg)}. Setting it up here moves it to this hub.</div>`;
+  h+=`<button class="go" data-sgo="${esc(b.port)}" data-move="${b.state==='other'?1:0}">${b.state==='other'?'Move it here and set up':'Set up'}</button>`;
+  h+=`<div class="mut" style="font-size:12px;margin-top:6px">Keep it plugged in: it restarts once (about 5 s).</div>`}
+ else if(b.state==='working')h+='<div class="mut">Keep it plugged in.</div>';
+ else if(b.state==='done')h+=`<div>${b.role==='wearable'?'Unplug it and put it on.':'Unplug it and put it in its room.'}</div>`;
+ else if(b.state==='already')h+='<div class="mut">Nothing to do. Unplug it whenever you like.</div>';
+ else if(b.state==='failed')h+=`<div class="k-bad">${esc(b.msg)}</div><button data-sretry="${esc(b.port)}" style="margin-top:8px">Try again</button>`;
+ else if(b.state==='no_reply')h+='<div class="mut">It doesn\'t answer: its firmware is older than guided setup. Flash the current SafeNet image, then plug it in again.</div>';
+ else if(b.msg)h+=`<div class="mut">${esc(b.msg)}</div>`;
+ if(b.steps&&b.steps.length)h+='<ol class="steps mut">'+b.steps.map(x=>`<li>${esc(x)}</li>`).join('')+'</ol>';
+ return h}
+function setup(st){const boards=st.boards||[];
+ const need=st.ok&&(boards.length||!st.site);$('setupwrap').style.display=need?'':'none';if(!need||setupTyping)return;
+ let h='';
+ if(!st.site)h+=`<div class="card setup"><div class="big">Name this hub</div><div class="mut">Boards set up here get this hub's own ID, so they never talk to another home's.</div>
+  <input id="sitename" placeholder="e.g. Maple House"><button class="go" id="sitego">Create</button></div>`;
+ h+=boards.map(b=>`<div class="card setup ${b.state==='done'||b.state==='already'?'done':['failed','no_reply','busy'].includes(b.state)?'bad':''}">
+  <div class="mut mono">${esc(b.port)}${b.board?' · '+esc(b.board):''}${b.fw?' · fw '+esc(b.fw):''}</div>
+  <div class="big">${esc(stitle(b))}</div>${sbody(b,st.site)}</div>`).join('');
+ $('setup').innerHTML=h;
+ document.querySelectorAll('#setup input').forEach(i=>{i.onfocus=()=>setupTyping=true;
+  if(i.dataset.sname)i.oninput=()=>snames[i.dataset.sname]=i.value;i.onblur=()=>setTimeout(()=>setupTyping=false,300)})}
+async function spost(path,body){try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+ if(!r.ok)alert(await r.text()||('Error '+r.status))}catch(e){alert('Dashboard not reachable')}setupTyping=false;tick()}
+$('setup').onclick=e=>{const b=e.target.closest('button');if(!b)return;
+ if(b.id==='sitego'){const n=$('sitename').value.trim();if(n){b.disabled=true;spost('setup/site',{name:n})}return}
+ if(b.dataset.sgo){const i=document.querySelector(`[data-sname="${CSS.escape(b.dataset.sgo)}"]`);b.disabled=true;
+  spost('setup/start',{port:b.dataset.sgo,name:i?i.value.trim():'',move:b.dataset.move==='1'});return}
+ if(b.dataset.sretry){spost('setup/retry',{port:b.dataset.sretry})}};
 // Test only: the root calls a wearable built with CONFIG_SN_REMOTE_CALL (no alert needed).
 function callRow(w){const c=w.call;if(!c)return'';const st=c.stat||{};
  const done=['ENDED','CANCELLED','NO_CALL'].includes(c.phase);
@@ -781,6 +848,9 @@ def make_handler(state):
                 return
             if self.path == "/room":
                 self.post_room()
+                return
+            if self.path.startswith("/setup/"):
+                self.post_setup()
                 return
             m = re.fullmatch(r"/ack/(\d+)", self.path)
             if not m:
@@ -840,6 +910,46 @@ def make_handler(state):
             self.send_response(204)
             self.end_headers()
 
+        def post_setup(self):
+            """Guided setup: /setup/start {"port", "name", "move"}, /setup/retry
+            {"port"}, /setup/site {"name"}. 409 with the reason as text when refused."""
+            st = state.setup
+            if not st or not st.ok:
+                self.send_error(404)
+                return
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+                if not 0 <= n <= 1024:
+                    raise ValueError("bad length")
+                d = json.loads(self.rfile.read(n) or b"{}")
+                what = self.path[len("/setup/"):]
+                if what == "start":
+                    why = st.start_setup(str(d["port"]), str(d.get("name", "")), bool(d.get("move")))
+                elif what == "retry":
+                    st.retry(str(d["port"]))
+                    why = ""
+                elif what == "site":
+                    name = str(d.get("name", "")).strip()
+                    if not name:
+                        raise ValueError("no name")
+                    why = "" if st.create_site(name) else "this hub already has a site"
+                else:
+                    self.send_error(404)
+                    return
+            except (ValueError, KeyError, TypeError):
+                self.send_error(400)
+                return
+            if why:
+                body = why.encode()
+                self.send_response(409)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(204)
+            self.end_headers()
+
         def post_room(self):
             """{"mac": "00:70:07:ad:7a:20", "name": "kitchen"}; an empty name clears it."""
             try:
@@ -862,7 +972,7 @@ def make_handler(state):
 
         def do_GET(self):
             if self.path.startswith("/state"):
-                body = json.dumps(state.snapshot()).encode()
+                body = json.dumps(state.snapshot_all()).encode()
                 ctype = "application/json"
             elif self.path in ("/", "/index.html"):
                 body = PAGE.encode()
@@ -909,6 +1019,8 @@ def main():
     ap.add_argument("--low-batt-pct", type=int, default=int(os.environ.get("SN_LOW_BATT_PCT", 20)),
                     help="warn when a wearable on battery is at or below this level "
                          "(default: $SN_LOW_BATT_PCT, else 20)")
+    ap.add_argument("--no-setup", action="store_true",
+                    help="no guided setup of boards plugged into this machine's USB")
     args = ap.parse_args()
 
     port = args.port
@@ -935,6 +1047,15 @@ def main():
             with state.lock:
                 return time.time() - state.last_line if state.last_line else None
         alerter.watch_root(line_age)
+    if not args.no_setup:
+        def set_up(role, wid, name):
+            with state.lock:
+                state.event("root", f"{role.capitalize()} {wid} set up from the dashboard"
+                                    + (f" ({name})" if name else ""))
+            if role == "wearable" and name:
+                state.set_wearer(wid, name)
+        state.setup = sn_setup.Setup(on_done=set_up)
+        state.setup.start()
     threading.Thread(target=reader, args=(state, log, not args.port), daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", args.http), make_handler(state))
 
@@ -942,6 +1063,9 @@ def main():
     print(f"Alerts:       {state.notify}")
     print(f"Not worn:     flagged after {args.not_worn_s:.0f} s off the skin")
     print(f"Raw log:      {os.path.relpath(log_path)}")
+    if state.setup:
+        print("Setup:        " + ("boards plugged into USB here" if state.setup.ok
+                                  else f"OFF ({state.setup.why_off})"))
     print(f"Dashboard:    http://localhost:{args.http}/")
     for ip in lan_ips():
         print(f"  on a phone: http://{ip}:{args.http}/   (same network; the firewall must allow it)")

@@ -117,7 +117,11 @@ int main(int argc, char **argv)
 			fprintf(f, "%ld %ld %d %d\n", c.company, c.id < 0 ? 0 : c.id,
 				base_role == SN_ROLE_ROOT ? c.role : base_role, c.has_key || has_key);
 			fclose(f);
-			out("SN-OK set, rebooting\r\n");
+			/* FAKE_SILENT_OK: reboot before the reply leaves, as the
+			 * nRF firmware before 2026-12-02 did. */
+			if (!getenv("FAKE_SILENT_OK")) {
+				out("SN-OK set, rebooting\r\n");
+			}
 			usleep(300000);
 			load();
 			break;
