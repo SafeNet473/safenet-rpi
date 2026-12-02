@@ -72,7 +72,7 @@ def wait(port, states, timeout=15):
 reg_path, keys_path = T / "reg.json", T / "keys.json"
 done = []
 st = sn_setup.Setup(registry=reg_path, keys=keys_path, ports=lambda: dict(plugged_ports),
-                    on_done=lambda *a: done.append(a), settle_s=0)
+                    on_done=lambda *a: done.append(a), settle_s=0, esp_wait_s=8)
 plugged_ports = {}
 
 state = d.State("/dev/null", str(T / "names.json"))
@@ -203,6 +203,47 @@ b = wait(other, ("done", "failed"), 30)
 info = sp.query_port(other, "nrf")
 check("anchor moved here, keeps ID 5", b["state"] == "done" and info["company"].lower() == "0xfffe"
       and info["id"] == "5")
+
+check("moved anchor: its ESP32 took the company", b.get("esp", {}).get("state") == "ok"
+      and b["esp"]["company"].lower() == "0xfffe" and any("ESP32 has company 0xFFFE" in x for x in b["steps"]))
+
+# --- an Argon: its ESP32 through the nRF (SN ESP?, SN_T_PROV)
+ar = board("anchor", "ar", fake_id=6, fake_board="particle_argon", fake_uid="9191919191919191",
+           fake_esp_mesh=2, fake_esp_adopt_ms=1500)
+plugged_ports[ar] = "ar"
+b = wait(ar, ("ready",))
+check("new Argon: the card shows its ESP32 isn't set up", b.get("esp", {}).get("state") == "ok"
+      and not b["esp"]["prov"] and "isn't set up" in b["esp"]["text"])
+check("start -> 204", post("/setup/start", {"port": ar})[0] == 204)
+b = wait(ar, ("done", "failed"), 30)
+check(f"Argon set up, ESP32 on the mesh ({b['steps'][-1]})", b["state"] == "done"
+      and b["esp"]["state"] == "ok" and b["esp"]["mesh"] == 2 and "layer 2" in b["steps"][-1]
+      and b["steps"][-1].startswith("Checked:"))
+dev, _ = sp.open_any(ar, "nrf")
+check("SN ESP ERASE reaches the ESP32", dev.command("SN ESP ERASE", 3).startswith("SN-OK"))
+check("right after: the ESP32 has nothing", dev.query_esp(3)[1]["prov"] == "0")
+time.sleep(1.7)
+check("then takes the company back from its nRF", dev.query_esp(3)[1]["prov"] == "1")
+check("SN ESP with a bad command: refused", dev.command("SN ESP BOOT", 3).startswith("SN-ERR"))
+dev.close()
+
+old_esp = board("anchor", "oe", fake_id=7, fake_board="particle_argon", fake_uid="a1a1a1a1a1a1a1a1",
+                fake_esp="old")
+plugged_ports[old_esp] = "oe"
+b = wait(old_esp, ("ready",), 20)
+check("old ESP32 firmware: the card says so", b.get("esp", {}).get("state") == "old_esp")
+check("start -> 204", post("/setup/start", {"port": old_esp})[0] == 204)
+b = wait(old_esp, ("done", "failed"), 40)
+check("old ESP32: the nRF is still set up, with a note", b["state"] == "done"
+      and b["steps"][-1].startswith("Note:") and "before SN ESP" in b["steps"][-1])
+
+on = board("anchor", "on", fake_id=8, fake_uid="b1b1b1b1b1b1b1b1", fake_esp="nrfold")
+plugged_ports[on] = "on"
+b = wait(on, ("ready",), 20)
+check("nRF without SN ESP: said so", b.get("esp", {}).get("state") == "old_nrf")
+dev, _ = sp.open_any(on, "nrf")
+check("esp_status on a wearable: none", sp.esp_status(w91, 3)[0] == "none")
+dev.close()
 
 # --- old firmware: no reply
 old = silent()

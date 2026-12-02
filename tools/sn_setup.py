@@ -7,9 +7,11 @@ runs the same steps as `provision/safenet_provision.py run` (the board's ID,
 this site's company ID and, for a wearable, a fresh voice key), then checks what
 the board reports after its reboot and records it in ~/.safenet/.
 
-Only nRF boards (anchors' nRF and wearables). ESP32s are left alone: the root's
-port belongs to safenet-mux, and the voice link's FTDI looks like an ESP32 to
-USB. Set those up with the setup tool. A board that doesn't answer SN? runs
+Only nRF boards (anchors' nRF and wearables). ESP32s on their own USB are left
+alone: the root's port belongs to safenet-mux, and the voice link's FTDI looks
+like an ESP32 to USB. Set those up with the setup tool. An anchor's own ESP32
+(the Argon's, which has no USB) is asked through its nRF ("SN ESP?"): the card
+shows whether it has taken the company and found the mesh. A board that doesn't answer SN? runs
 firmware from before provisioning and has to be flashed first.
 
 The site (company ID) comes from ~/.safenet/provisioning.json. Without one the
@@ -60,7 +62,7 @@ class Setup:
     use), unsupported (not an anchor or wearable)."""
 
     def __init__(self, registry=None, keys=None, ports=None, on_done=None, poll_s=1.0,
-                 settle_s=3.0, taken=None):
+                 settle_s=3.0, taken=None, esp_wait_s=40.0):
         self.ok = sp is not None
         self.why_off = IMPORT_ERROR
         self.lock = threading.Lock()
@@ -72,6 +74,7 @@ class Setup:
         self.ports = ports or nrf_ports
         self.on_done = on_done  # (role, id, name) after a board is set up
         self.poll_s, self.settle_s = poll_s, settle_s
+        self.esp_wait_s = esp_wait_s  # an anchor's ESP32 takes the company in ~15 s
         # role -> IDs in use outside the registry (the dashboard: anchors and
         # wearables heard on the mesh). A factory board's build ID can be one.
         self.taken = taken or (lambda role: set())
@@ -170,7 +173,23 @@ class Setup:
             self._set(port, state="no_reply",
                       msg="it doesn't answer SN?: its firmware is from before guided setup")
             return
-        self._set(port, **self._classify(info))
+        out = self._classify(info)
+        if out.get("role") == "anchor" and out["state"] not in ("failed", "unsupported"):
+            out["esp"] = self._esp(port, sp.esp_status, 3.0)
+        self._set(port, **out)
+
+    def _esp(self, port, how, *args):
+        """An anchor's ESP32, as the card shows it: {state, company, mesh, text}."""
+        try:
+            reg = self.registry()
+            st, info = how(port, *args)
+        except Exception as e:  # the ESP32 is extra: never fail a board over it
+            return {"state": "no_reply", "text": f"couldn't ask its ESP32 ({e})"}
+        info = info or {}
+        mesh = info.get("mesh", "")
+        return {"state": st, "company": info.get("company"), "prov": info.get("prov") == "1",
+                "mesh": int(mesh) if str(mesh).isdigit() else None,
+                "text": sp.esp_summary(st, info, reg.company)}
 
     def _classify(self, info):
         role = info.get("role")
@@ -243,6 +262,12 @@ class Setup:
             step(f"error: {e}")
         if ok:
             step("Checked: the board reports its new identity")
+            if role == "anchor":
+                step("Waiting for its ESP32 to take the company (it restarts once)")
+                esp = self._esp(port, sp.wait_esp_company, reg.company, self.esp_wait_s)
+                good = esp["state"] == "ok"
+                step(("Checked: " if good else "Note: ") + esp["text"])
+                self._set(port, esp=esp)
             if self.on_done:
                 try:
                     self.on_done(role, dev_id, name)

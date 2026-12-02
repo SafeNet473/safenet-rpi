@@ -186,6 +186,8 @@ def parse_kv(line: str) -> dict:
     return dict(kv.split("=", 1) for kv in line.split()[1:] if "=" in kv)
 
 
+SN_ESP_WAIT_S = 3.0  # the nRF answers SN ESP within SN_PROV_ESP_TIMEOUT_MS (2 s)
+
 PROV_CHECKS = {
     "kind": re.compile(r"nrf|esp32"),
     "role": re.compile(r"anchor|wearable|root"),
@@ -267,6 +269,35 @@ class Device:
         self.send(line)
         return self.wait_for([OK_RE, ERR_RE], timeout)
 
+    def query_esp(self, timeout: float = 8.0):
+        """The anchor nRF's own ESP32, through the nRF (SN ESP?, common
+        2026-12-02). Returns (state, info): ("ok", its SN-PROV dict),
+        ("old_esp", None) when the nRF says the ESP32 didn't answer (ESP32
+        firmware from before SN ESP, or rebooting), ("old_nrf", None) when the
+        nRF doesn't know SN ESP, ("none", None) for an nRF with no ESP32, or
+        ("no_reply", None)."""
+        end = time.time() + timeout
+        state = "no_reply"
+        while time.time() < end:
+            self.send("SN ESP?")
+            line = self.wait_for([PROV_RE, ERR_RE], SN_ESP_WAIT_S)
+            if not line:
+                continue
+            if line.startswith("SN-PROV"):
+                info = parse_kv(line)
+                if prov_ok(info) and info.get("kind") == "esp32":
+                    return "ok", info
+                time.sleep(0.3)  # damaged: ask again
+            elif "no ESP32" in line:
+                return "none", None
+            elif "unknown command" in line:
+                return "old_nrf", None
+            elif "did not answer" in line:
+                state = "old_esp"  # or rebooting right now: ask until the time is up
+            else:
+                return "no_reply", None
+        return state, None
+
 
 class PortBusy(Exception):
     pass
@@ -293,6 +324,59 @@ def query_port(port: str, kind: str = "unknown", timeout: float = 4.0):
     if dev:
         dev.close()
     return info
+
+
+def esp_status(port: str, timeout: float = 8.0):
+    """(state, info) of the anchor nRF on port's ESP32: see Device.query_esp."""
+    dev, info = open_any(port, "nrf")
+    if not dev:
+        return "no_reply", None
+    try:
+        return dev.query_esp(timeout)
+    finally:
+        dev.close()
+
+
+def wait_esp_company(port: str, company: int, timeout: float = 40.0):
+    """After an anchor nRF is set up its ESP32 takes the company from the nRF's
+    status frame and reboots once: up to ~15 s. Returns the last (state, info);
+    state "ok" means it has the company."""
+    end = time.time() + timeout
+    last = ("no_reply", None)
+    while time.time() < end:
+        try:
+            last = esp_status(port, min(8.0, max(1.0, end - time.time())))
+        except PortBusy:
+            last = ("no_reply", None)
+        state, info = last
+        if state in ("none", "old_nrf"):
+            return last
+        if state == "ok" and info.get("prov") == "1" and company_of(info) == company:
+            return last
+        time.sleep(2.0)
+    if last[0] == "ok":
+        return "other_company", last[1]
+    return last
+
+
+def esp_summary(state: str, info, company: int) -> str:
+    """One line about an anchor's ESP32 for a person."""
+    if state == "ok":
+        if info.get("prov") != "1":
+            return "its ESP32 isn't set up yet"
+        c = company_of(info)
+        if company and c != company:
+            return f"its ESP32 still has company 0x{c:04X}"
+        mesh = int(info["mesh"]) if str(info.get("mesh", "")).isdigit() else 0
+        where = (f"on the mesh (layer {mesh})" if mesh > 0 else
+                 "not on the mesh yet: is the root set up for this company?")
+        return f"its ESP32 has company 0x{c:04X}, {where}"
+    if state == "other_company":
+        return f"its ESP32 kept company 0x{company_of(info):04X}"
+    return {"old_esp": "its ESP32 runs firmware from before SN ESP: update it to join this site's mesh",
+            "old_nrf": "its nRF firmware can't reach the ESP32 (before SN ESP)",
+            "none": "no ESP32 on this board",
+            }.get(state, "its ESP32 didn't answer")
 
 
 def wait_back(port: str, kind: str, timeout: float = 20.0):
@@ -627,7 +711,9 @@ def provision(port: str, hint: str, reg: Registry, keys: Keys, fw_dir: Path, arg
     label = f"ESP32 {role.upper()}" if kind == "esp32" else f"{role.upper()} {dev_id}"
     say(f"  OK  {label}  company 0x{reg.company:04X}  (write this on the board)")
     if kind == "nrf" and role == "anchor":
-        say("  its ESP32 picks up the company ID from this nRF and restarts once by itself")
+        say("  waiting for its ESP32 to take the company (it restarts once by itself)...")
+        st, einfo = wait_esp_company(port, reg.company)
+        say(f"  {esp_summary(st, einfo, reg.company)}")
     return True
 
 

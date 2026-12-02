@@ -785,6 +785,7 @@ function sbody(b,site){const id=b.new_id;let h='';
  else if(b.state==='failed')h+=`<div class="k-bad">${esc(b.msg)}</div><button data-sretry="${esc(b.port)}" style="margin-top:8px">Try again</button>`;
  else if(b.state==='no_reply')h+='<div class="mut">It doesn\'t answer: its firmware is older than guided setup. Flash the current SafeNet image, then plug it in again.</div>';
  else if(b.msg)h+=`<div class="mut">${esc(b.msg)}</div>`;
+ if(b.esp&&b.esp.text&&b.state!=='working')h+=`<div class="${b.esp.state==='ok'&&b.esp.mesh?'k-mesh':'mut'}" style="margin-top:6px">ESP32: ${esc(b.esp.text.replace(/^its ESP32 /,''))}</div>`;
  if(b.steps&&b.steps.length)h+='<ol class="steps mut">'+b.steps.map(x=>`<li>${esc(x)}</li>`).join('')+'</ol>';
  return h}
 function setup(st){const boards=st.boards||[];
