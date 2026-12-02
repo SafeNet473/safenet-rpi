@@ -127,13 +127,16 @@ class Registry:
     def used_ids(self, role: str) -> set:
         return {d["id"] for d in self.devices if d["kind"] == "nrf" and d["role"] == role}
 
-    def pick_id(self, role: str, current: int, provisioned: bool) -> int:
+    def pick_id(self, role: str, current: int, provisioned: bool, taken=()) -> int:
         """A board seen before keeps its ID. A new one keeps the ID it reports
         (built with, or set by an earlier run whose reply was lost) if that is
         free, so boards already labelled keep their labels; else it gets the
-        lowest free one. `provisioned` is kept for callers; it no longer matters."""
+        lowest free one. `taken`: IDs in use by boards the registry doesn't
+        know (heard on the mesh, built in before provisioning existed). They
+        don't count against a board already provisioned for this company: the
+        ID it reports was given to it, and it may be the one heard."""
         ids = ANCHOR_IDS if role == "anchor" else WEARABLE_IDS
-        used = self.used_ids(role)
+        used = self.used_ids(role) | (set() if provisioned else set(taken))
         if current in ids and current not in used:
             return current
         for i in ids:
@@ -481,15 +484,15 @@ def is_set_up(info: dict, reg: Registry, keys: Keys) -> bool:
     return info.get("role") != "wearable" or (info.get("key") == "1" and bool(keys.get(known["id"])))
 
 
-def plan_nrf(info: dict, reg: Registry, keys: Keys, new_key: bool = True):
+def plan_nrf(info: dict, reg: Registry, keys: Keys, new_key: bool = True, taken=()):
     """The ID, voice key and SN SET line for an anchor or wearable nRF that
     answered SN?. Asks nothing. Returns (role, dev_id, key_hex, cmd); with
     new_key=False a new wearable's key is left out (key_hex None), to show
-    the plan before running it."""
+    the plan before running it. taken: see Registry.pick_id."""
     role = info["role"]
     known = reg.find(info.get("uid", "?"), "nrf")
     prov = info.get("prov") == "1" and company_of(info) == reg.company
-    dev_id = known["id"] if known else reg.pick_id(role, int(info.get("id", 0)), prov)
+    dev_id = known["id"] if known else reg.pick_id(role, int(info.get("id", 0)), prov, taken)
     cmd = f"SN SET company=0x{reg.company:04X} id={dev_id}"
     key_hex = None
     if role == "wearable":

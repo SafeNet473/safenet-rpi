@@ -60,7 +60,7 @@ class Setup:
     use), unsupported (not an anchor or wearable)."""
 
     def __init__(self, registry=None, keys=None, ports=None, on_done=None, poll_s=1.0,
-                 settle_s=3.0):
+                 settle_s=3.0, taken=None):
         self.ok = sp is not None
         self.why_off = IMPORT_ERROR
         self.lock = threading.Lock()
@@ -72,6 +72,9 @@ class Setup:
         self.ports = ports or nrf_ports
         self.on_done = on_done  # (role, id, name) after a board is set up
         self.poll_s, self.settle_s = poll_s, settle_s
+        # role -> IDs in use outside the registry (the dashboard: anchors and
+        # wearables heard on the mesh). A factory board's build ID can be one.
+        self.taken = taken or (lambda role: set())
 
     # ------------------------------------------------------------------ registry
     def registry(self):
@@ -185,7 +188,8 @@ class Setup:
         if sp.is_set_up(info, reg, self.keys):
             return dict(out, state="already", new_id=out["id"])
         try:
-            _, new_id, _, _ = sp.plan_nrf(info, reg, self.keys, new_key=False)
+            _, new_id, _, _ = sp.plan_nrf(info, reg, self.keys, new_key=False,
+                                          taken=self._taken(info))
         except sp.SetupError as e:
             return dict(out, state="failed", msg=str(e))
         other = sp.company_of(info)
@@ -193,6 +197,13 @@ class Setup:
             return dict(out, state="other", new_id=new_id,
                         msg=f"set up for another site (company 0x{other:04X})")
         return dict(out, state="ready", new_id=new_id)
+
+    def _taken(self, info):
+        try:
+            return set(self.taken(info.get("role")))
+        except Exception as e:  # the dashboard's state must never stop a setup
+            print(f"setup: taken IDs: {e}", file=sys.stderr, flush=True)
+            return set()
 
     # ------------------------------------------------------------------ setting up
     def start_setup(self, port, name="", move=False):
@@ -222,7 +233,7 @@ class Setup:
                     b["steps"].append(text.strip())
         try:
             reg = self.registry()
-            role, dev_id, key_hex, cmd = sp.plan_nrf(info, reg, self.keys)
+            role, dev_id, key_hex, cmd = sp.plan_nrf(info, reg, self.keys, taken=self._taken(info))
             step(f"Giving it {role} ID {dev_id} and company 0x{reg.company:04X}"
                  + (", with a new voice key" if role == "wearable" and not self.keys.get(dev_id) else ""))
             ok = sp.apply_identity(port, "nrf", info, reg, self.keys, role, dev_id, key_hex, cmd,

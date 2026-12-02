@@ -239,6 +239,37 @@ check("whole reply accepted", sp.prov_ok(sp.parse_kv(line.decode())))
 check("ESP32 reply (no id/key) accepted", sp.prov_ok(sp.parse_kv(
     "SN-PROV v=2 kind=esp32 role=root company=0x1234 id=0 key=0 prov=1 fw=2.0.0 board=esp32 uid=b03fd3519ce0")))
 
+# --- IDs already on the mesh (boards from before provisioning) aren't handed out again
+st.taken = state.ids_in_use
+for line in ("SN t=1.0 HELLO mac=7c:87:ce:4c:8f:d8 a=1 layer=2 rssi=-50 q=0 up=1 uok=1 ubad=0",
+             "SN t=1.0 HELLO mac=7c:87:ce:4c:9a:d4 a=3 layer=2 rssi=-50 q=0 up=1 uok=1 ubad=0",
+             "SN t=1.0 HELLO mac=7c:87:ce:4c:97:99 a=255 layer=2 rssi=-50 q=0 up=1 uok=1 ubad=0"):
+    state.feed(line)
+check("ids_in_use: heard anchors, not 255", {1, 3} <= state.ids_in_use("anchor")
+      and 255 not in state.ids_in_use("anchor"))
+fa = board("anchor", "fa", fake_id=1, fake_board="particle_argon", fake_uid="7171717171717171")
+plugged_ports[fa] = "fa"
+b = wait(fa, ("ready",))
+free = min(i for i in range(1, 64) if i not in state.ids_in_use("anchor") | {5})
+check(f"factory anchor built as 1, 1 on the mesh: offered {free}", b["new_id"] == free and free != 1)
+check("start -> 204", post("/setup/start", {"port": fa})[0] == 204)
+b = wait(fa, ("done", "failed"), 30)
+check("factory anchor set up with the free ID", b["state"] == "done"
+      and sp.query_port(fa, "nrf")["id"] == str(free))
+pa = board("anchor", "pa", fake_uid="8181818181818181")
+dev, _ = sp.open_any(pa, "nrf")
+dev.command("SN SET company=0xFFFE id=3")
+dev.close()
+time.sleep(0.5)
+plugged_ports[pa] = "pa"
+b = wait(pa, ("ready",))
+check("anchor already given 3 here (it is the 3 heard): keeps 3", b["new_id"] == 3)
+st.taken = lambda role: 1 / 0
+del plugged_ports[pa]
+st.scan()
+plugged_ports[pa] = "pa"
+check("a failing taken() doesn't stop setup", wait(pa, ("ready",))["state"] == "ready")
+
 # --- input checks
 check("unknown setup path -> 404", post("/setup/nope", {})[0] == 404)
 check("start without a port -> 400", post("/setup/start", {})[0] == 400)

@@ -300,6 +300,14 @@ class State:
             }
         return a
 
+    def ids_in_use(self, role):
+        """IDs of the anchors (HELLO, inventory) or wearables this page knows,
+        for guided setup: a factory board's build ID may already be on the mesh."""
+        with self.lock:
+            if role == "anchor":
+                return {a["id"] for a in self.anchors.values() if a["id"] and a["id"] != 255}
+            return {int(w) for w in self.wearables if str(w).isdigit()}
+
     def event(self, kind, text):
         self.events.appendleft({"wall": time.time(), "kind": kind, "text": text})
 
@@ -1054,7 +1062,7 @@ def main():
                                     + (f" ({name})" if name else ""))
             if role == "wearable" and name:
                 state.set_wearer(wid, name)
-        state.setup = sn_setup.Setup(on_done=set_up)
+        state.setup = sn_setup.Setup(on_done=set_up, taken=state.ids_in_use)
         state.setup.start()
     threading.Thread(target=reader, args=(state, log, not args.port), daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", args.http), make_handler(state))
