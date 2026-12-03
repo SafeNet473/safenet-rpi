@@ -147,12 +147,27 @@ class Registry:
     def record(self, kind: str, role: str, uid: str, dev_id: int, board: str, port: str) -> None:
         d = self.find(uid, kind)
         entry = {"kind": kind, "role": role, "uid": uid, "id": dev_id, "board": board,
-                 "port": port, "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+                 "port": stable_port(port), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
         if d:
             d.update(entry)
         else:
             self.devices.append(entry)
         self.save()
+
+
+def stable_port(port: str) -> str:
+    """The /dev/serial/by-id name of port (USB maker, product and serial), which
+    names the same board next time; /dev/ttyACMn only says what was plugged in
+    first. port itself when there is no such link (a pty, Windows)."""
+    byid = Path("/dev/serial/by-id")
+    try:
+        real = os.path.realpath(port)
+        for link in sorted(byid.iterdir()):
+            if os.path.realpath(link) == real:
+                return str(link)
+    except OSError:
+        pass
+    return port
 
 
 class Keys:
