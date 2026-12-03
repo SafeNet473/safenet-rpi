@@ -53,6 +53,13 @@ provision/safenet_provision.py; a wearer's name typed there goes into
 safenet_names.json. Needs pyserial; --no-setup turns it off. Like the rest of
 the page it has no login: the Cloudflare tunnel must keep only ^/phone/.
 
+Wearers (sn_contacts.py): every wearable has a wearer's name, which anyone
+can change like a room name, and its family's phone numbers in calling order,
+which only change with the setup PIN (python3 tools/sn_contacts.py pin on the
+Pi; 5 wrong PINs lock the form for 5 minutes). A fall calls that wearer's
+family, plus the site-wide TWILIO_TO as their setting says (only when they
+have no numbers / also / never). The page only ever gets numbers masked.
+
 Everything the root prints is also saved to logs/raw/walk_<date>.log with
 the PC's wall-clock time, for the write-up.
 
@@ -81,6 +88,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import sn_alert
+import sn_contacts
 import sn_setup
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -92,6 +100,8 @@ MAC_RE = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
 # the path is off.
 PHONE_TOKEN_PATH = os.environ.get("SN_PHONE_TOKEN_FILE") or os.path.expanduser("~/.config/safenet/phone-token")
 PHONE_KINDS = {"FALL", "SOS", "CANCEL"}
+
+PIN_TRIES, PIN_LOCK_S = 5, 300  # wrong setup PINs before a lock, and its length
 
 # Anchor ESPs from the board inventory; HELLO/ATTACH lines override this.
 KNOWN = {
@@ -182,6 +192,9 @@ class State:
         self.notify = ""      # sn_alert.Config.summary(), shown on the page
         self.cancels = set()  # (w, seq) of green presses already handled
         self.setup = None     # sn_setup.Setup: boards on the Pi's USB to set up
+        self.contacts = sn_contacts.DEFAULT_PATH  # each wearer's family numbers
+        self.site_numbers = []  # TWILIO_TO: never sent to the page unmasked
+        self.pin_fails, self.pin_locked_until = 0, 0.0
 
     def wearer_event(self, w, seq, kind, source, extra=None):
         """A wearable's new event_seq, from the root (ALERT, once per relaying
@@ -266,10 +279,34 @@ class State:
             save_names(self.names_path, self.names)
 
     def set_wearer(self, wid, name):
+        """The wearer's name for wearable wid; an empty name clears it."""
         with self.lock:
             if name:
                 self.names["wearables"][str(wid)] = name
+            else:
+                self.names["wearables"].pop(str(wid), None)
             save_names(self.names_path, self.names)
+
+    def pin_ok(self, pin):
+        """The setup PIN (sn_contacts.py pin). After PIN_TRIES wrong ones, every
+        try is refused for PIN_LOCK_S: a 4-digit PIN can't be guessed from the
+        network. Returns "", or why not."""
+        now = time.time()
+        if now < self.pin_locked_until:
+            return f"too many wrong PINs: try again in {int(self.pin_locked_until - now) + 1} s"
+        if not sn_contacts.load(self.contacts)["pin"]:
+            return "no setup PIN yet: on the Pi, run python3 tools/sn_contacts.py pin"
+        if sn_contacts.check_pin(pin, self.contacts):
+            self.pin_fails = 0
+            return ""
+        self.pin_fails += 1
+        if self.pin_fails >= PIN_TRIES:
+            self.pin_fails = 0
+            self.pin_locked_until = now + PIN_LOCK_S
+            with self.lock:
+                self.event("bad", f"{PIN_TRIES} wrong setup PINs: locked for {PIN_LOCK_S // 60} min")
+            return f"wrong PIN, {PIN_TRIES} times: try again in {PIN_LOCK_S} s"
+        return "wrong PIN"
 
     def place(self, aid):
         """'Anchor 2 (kitchen)' for the anchor with ID aid."""
@@ -553,6 +590,12 @@ class State:
     def snapshot_all(self):
         s = self.snapshot()
         s["setup"] = self.setup.snapshot() if self.setup else {"ok": False, "why": "off", "boards": []}
+        with self.lock:
+            wids = set(self.wearables) | set(self.names["wearables"])
+        try:
+            s["contacts"] = sn_contacts.view(self.site_numbers, wids, self.contacts)
+        except Exception as e:  # never break the page over the contacts file
+            s["contacts"] = {"wearables": {}, "site": [], "pin_set": False, "error": str(e)}
         return s
 
 
@@ -647,6 +690,8 @@ max-width:520px;width:100%;text-align:center;box-shadow:0 10px 40px rgba(0,0,0,.
 .calls{display:flex;gap:8px;margin-top:8px}.calls button{flex:1;padding:8px}
 .setup{border-left:5px solid var(--acc)}.setup.done{border-left-color:var(--ok)}.setup.bad{border-left-color:var(--bad)}
 .setup .big{font-size:20px;font-weight:700;margin:2px 0 6px}.setup .steps{font-size:13px;margin:6px 0 0;padding-left:18px}
+.wr input,.wr textarea,.wr select{width:100%;border:1px solid var(--line);background:transparent;color:var(--fg);border-radius:6px;padding:6px 8px;margin:4px 0;font:inherit;box-sizing:border-box}
+.wr textarea{min-height:64px}
 .setup input{width:100%;border:1px solid var(--line);background:transparent;color:var(--fg);border-radius:6px;padding:6px 8px;margin:6px 0;font:inherit}
 .setup .go{width:100%;padding:10px;font-weight:700;background:var(--acc);color:#fff;border:0;border-radius:8px}
 button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;padding:4px 10px;cursor:pointer}
@@ -662,6 +707,7 @@ button{font:inherit;border:1px solid var(--line);background:var(--card);color:va
 <div id="setupwrap" style="display:none"><h2>Set up new boards</h2><div id="setup" class="grid"></div></div>
 <h2>Falls</h2><div id="falls" class="card"></div>
 <h2>Wearables</h2><div id="wear" class="grid"></div>
+<h2>Wearers and who to call</h2><div class="mut" id="callnote" style="margin:-4px 0 8px"></div><div id="wearers" class="grid"></div>
 <h2>Anchors (mesh health)</h2><div id="anc" class="grid"></div>
 <h2>Messages at the root</h2><div class="card log" id="log"></div>
 <p class="mut" style="font-size:12px">Link RSSI: green ≥ −70 dBm, yellow ≥ −80, red below (a hop stops being usable
@@ -763,6 +809,41 @@ async function tick(){
  if(s.events.length&&s.events[0].kind==='move'&&s.events[0].wall>(window._lm||0)){window._lm=s.events[0].wall;beep(880)}
  falls(s);
  setup(s.setup||{});
+ wearers(s);
+}
+// Wearers: a name (anyone) and their family's numbers (setup PIN), sn_contacts.py.
+let wrEditing=false,wrOpen={};
+const SITE_LIST={if_empty:'Site list only if no family numbers',also:'Family, then the site list',never:'Family only'};
+function wearers(s){const c=s.contacts||{wearables:{}};if(wrEditing)return;
+ const ids=[...new Set([...s.wearables.map(w=>String(w.id)),...Object.keys(c.wearables||{}),...Object.keys(wnames)])]
+  .sort((a,b)=>a-b);
+ $('callnote').textContent=(c.pin_set?'':'Numbers can be changed once a setup PIN is set on the Pi (python3 tools/sn_contacts.py pin). ')+
+  `Site list: ${c.site&&c.site.length?c.site.join(', '):'none'}.`;
+ $('wearers').innerHTML=ids.map(id=>{const w=(c.wearables||{})[id]||{numbers:[],site_list:'if_empty',calls:c.site||[]};
+  const open=wrOpen[id];
+  return`<div class="card wr"><div class="mut">Wearable ${esc(id)}</div>
+  <input data-wname="${esc(id)}" placeholder="Wearer's name" value="${esc(wnames[id]||'')}">
+  <div class="row"><span>A fall calls</span><span class="${w.calls.length?'':'k-bad'}">${w.calls.length?esc(w.calls.join(' → ')):'nobody!'}</span></div>
+  <div class="mut" style="font-size:12px">${esc(SITE_LIST[w.site_list]||w.site_list)}</div>
+  ${open?`<textarea data-wnums="${esc(id)}" placeholder="One number per line, in calling order, e.g. +17345550101"></textarea>
+  <div class="mut" style="font-size:12px">Now: ${esc(w.numbers.join(', ')||'none')}. Saving replaces them all.</div>
+  <select data-wsite="${esc(id)}">${Object.entries(SITE_LIST).map(([k,v])=>`<option value="${k}"${k===w.site_list?' selected':''}>${esc(v)}</option>`).join('')}</select>
+  <input data-wpin="${esc(id)}" type="password" inputmode="numeric" autocomplete="off" placeholder="Setup PIN">
+  <button class="go" data-wsave="${esc(id)}">Save numbers</button> <button data-wcancel="${esc(id)}">Cancel</button>
+  <div class="k-bad" data-wmsg="${esc(id)}"></div>`
+  :`<button data-wopen="${esc(id)}" style="margin-top:6px">Change numbers</button>`}</div>`}).join('')
+  ||'<div class="card mut">No wearable yet.</div>';
+ document.querySelectorAll('#wearers input,#wearers textarea,#wearers select').forEach(i=>{
+  i.onfocus=()=>wrEditing=true;i.onblur=()=>setTimeout(()=>{if(!document.activeElement||!document.activeElement.closest('#wearers'))wrEditing=false},200)});
+ document.querySelectorAll('[data-wname]').forEach(i=>{const id=i.dataset.wname;
+  i.onchange=()=>fetch('wearer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:+id,name:i.value.trim()})});
+  i.onkeydown=e=>{if(e.key==='Enter')i.blur()}});
+ document.querySelectorAll('[data-wopen]').forEach(b=>b.onclick=()=>{wrOpen[b.dataset.wopen]=1;wearers(s)});
+ document.querySelectorAll('[data-wcancel]').forEach(b=>b.onclick=()=>{delete wrOpen[b.dataset.wcancel];wrEditing=false;wearers(s)});
+ document.querySelectorAll('[data-wsave]').forEach(b=>b.onclick=async()=>{const id=b.dataset.wsave,q=k=>document.querySelector(`[data-${k}="${id}"]`);
+  const r=await fetch('wearer/calls',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:+id,pin:q('wpin').value,
+   numbers:q('wnums').value.split(/[\n,;]+/).map(x=>x.trim()).filter(Boolean),site_list:q('wsite').value})});
+  if(r.ok){delete wrOpen[id];wrEditing=false;tick()}else q('wmsg').textContent=await r.text()||('error '+r.status)});
 }
 // Guided setup: boards plugged into the Pi's USB (sn_setup.py).
 let setupTyping=false,snames={};
@@ -857,6 +938,9 @@ def make_handler(state):
                 return
             if self.path == "/room":
                 self.post_room()
+                return
+            if self.path in ("/wearer", "/wearer/calls"):
+                self.post_wearer()
                 return
             if self.path.startswith("/setup/"):
                 self.post_setup()
@@ -959,6 +1043,59 @@ def make_handler(state):
             self.send_response(204)
             self.end_headers()
 
+        def reply(self, code, text=""):
+            body = text.encode()
+            self.send_response(code)
+            if body:
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def post_wearer(self):
+            """/wearer {"id": 91, "name": "Grandma"}: anyone, like room names.
+            /wearer/calls {"id": 91, "pin": "...", "numbers": ["+1734..."],
+            "site_list": "if_empty|also|never"}: only with the setup PIN."""
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+                if n > 2048:
+                    raise ValueError("too long")
+                d = json.loads(self.rfile.read(n))
+                wid = int(d["id"])
+                if not 64 <= wid <= 254:
+                    raise ValueError("bad wearable id")
+            except (ValueError, KeyError, TypeError):
+                self.reply(400, "bad request")
+                return
+            try:
+                if self.path == "/wearer":
+                    name = re.sub(r"[\x00-\x1f]", "", str(d.get("name", ""))).strip()[:40]
+                    state.set_wearer(wid, name)
+                    with state.lock:
+                        state.event("root", f"Wearable {wid} is now " + (f"{name}'s" if name else "unnamed"))
+                    self.reply(204)
+                    return
+                why = state.pin_ok(d.get("pin"))
+                if why:
+                    self.reply(429 if "try again" in why else 409 if "no setup PIN" in why else 403, why)
+                    return
+                nums = d.get("numbers") or []
+                if not isinstance(nums, list):
+                    raise ValueError("numbers must be a list")
+                sn_contacts.set_wearable(wid, nums, str(d.get("site_list", "if_empty")), state.contacts)
+                with state.lock:
+                    state.event("call", f"Wearable {wid}'s numbers changed "
+                                        f"({len([x for x in nums if str(x).strip()])} numbers, "
+                                        f"site list {d.get('site_list', 'if_empty')})")
+            except ValueError as e:
+                self.reply(400, str(e))
+                return
+            except OSError as e:
+                self.reply(500, f"cannot save: {e}")
+                return
+            self.reply(204)
+
         def post_room(self):
             """{"mac": "00:70:07:ad:7a:20", "name": "kitchen"}; an empty name clears it."""
             try:
@@ -1051,6 +1188,7 @@ def main():
         alerter = sn_alert.Alerter(cfg, state.log, state.alert_view)
         state.on_alert = alerter.submit
         state.notify = cfg.summary()
+        state.site_numbers, state.contacts = cfg.to, cfg.contacts
 
         def line_age():
             with state.lock:

@@ -6,8 +6,10 @@ A fall or SOS call from a wearable goes to a phone:
       -> ALSA loopback (8 kHz) -> baresip (registered with Twilio) -> Twilio -> phone
 
 When the root reports the call LIVE, the bridge asks Twilio (REST) to call the
-numbers in TWILIO_TO (or those listed in ~/safenet/voice_numbers.txt, by their
-last digits, in order). The phone hears the alert, then Twilio dials
+wearer's family, in order (set on the dashboard; tools/sn_contacts.py), then
+the site list as that wearer's setting says: TWILIO_TO, or the part of it
+~/safenet/voice_numbers.txt picks by last digits. The greeting says the
+wearer's name from the dashboard. The phone hears the alert, then Twilio dials
 sip:totem-001@safenet-umich.sip.twilio.com and baresip answers. Either side
 hanging up ends both.
 

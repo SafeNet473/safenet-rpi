@@ -24,8 +24,9 @@ speaker away from the wearable's mic.
   python3 tools/sn_pc_call.py --port /dev/ttyUSB2 --lc3 /path/to/liblc3.so
 
 --sip (the Raspberry Pi): a phone takes the call instead of this PC's speaker
-and mic. When the root reports a call LIVE, Twilio calls each TWILIO_TO number
-in turn (REST API: TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM,
+and mic. When the root reports a call LIVE, Twilio calls the wearer's family
+(tools/sn_contacts.py; the site-wide TWILIO_TO as their setting says) in turn
+(REST API: TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM,
 TWILIO_TO, as tools/sn_alert.py), says the alert, then dials --sip-uri: the
 Pi's baresip, registered with Twilio, which answers at once. Audio between this
 script and baresip goes through the ALSA loopback card (snd-aloop) at 8 kHz:
@@ -57,6 +58,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from xml.sax.saxutils import escape
+
+import sn_contacts
 
 from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
@@ -255,7 +258,8 @@ class Twilio:
 
     @property
     def ok(self):
-        return bool(self.sid and self.token and self.from_ and self.to)
+        """Twilio can place calls. Who is called depends on the wearer (sn_contacts)."""
+        return bool(self.sid and self.token and self.from_)
 
     def _req(self, path, form=None):
         url = f"https://api.twilio.com/2010-04-01/Accounts/{self.sid}/{path}"
@@ -334,7 +338,10 @@ class Call:
             self.dialing = None   # stream id the phone thread is working on
             self.state_file = args.state_file
             self.numbers_file = args.numbers_file
-            print("phone: " + (f"Twilio calls {', '.join(mask(n) for n in self.twilio.to)}, "
+            self.contacts = os.path.expanduser(args.contacts)
+            self.names_file = args.names
+            print("phone: " + (f"Twilio calls each wearer's family (site list "
+                               f"{', '.join(mask(n) for n in self.twilio.to) or 'none'}), "
                                f"then {args.sip_uri}" if self.twilio.ok
                                else "TWILIO_* not set: dry run, nobody is called"), flush=True)
         else:
@@ -535,7 +542,7 @@ class Call:
                       f"{s['plc']} concealed), to wearable {s['down']}{mic}", flush=True)
 
 
-    def numbers(self):
+    def site_numbers(self):
         """TWILIO_TO, or the part of it --numbers-file picks: one number (or its
         last digits) per line, in calling order. Read at every call, so it can be
         changed without a restart. Missing, empty or matching nothing: all."""
@@ -546,10 +553,32 @@ class Call:
             want = []
         picked = [n for w in want for n in self.twilio.to if n.endswith(w)]
         if want and picked:
-            print(f"phone: {self.numbers_file}: calling {', '.join(mask(n) for n in picked)}",
+            print(f"phone: {self.numbers_file}: site list {', '.join(mask(n) for n in picked)}",
                   flush=True)
             return picked
         return self.twilio.to
+
+    def numbers(self, wearable):
+        """This wearer's family, then the site list as their setting says
+        (sn_contacts.py, ~/.safenet/contacts.json, read at every call)."""
+        site = self.site_numbers()
+        try:
+            picked = sn_contacts.numbers_for(wearable, site, self.contacts)
+        except Exception as e:  # a broken contacts file must not stop the call
+            print(f"phone: can't read {self.contacts} ({e}): site list instead", flush=True)
+            return site
+        print(f"phone: wearable {wearable} calls {', '.join(mask(n) for n in picked) or 'nobody'}",
+              flush=True)
+        return picked
+
+    def wearer(self, wearable):
+        """'Grandma' from the dashboard's names file, or 'Wearable 91'."""
+        try:
+            with open(self.names_file) as f:
+                name = (json.load(f).get("wearables") or {}).get(str(wearable), "")
+        except (OSError, ValueError):
+            name = ""
+        return str(name).strip()[:40] or f"Wearable {wearable}"
 
     def voice_state(self, wearable, stream, state):
         """--sip: tell tools/sn_alert.py (SN_VOICE_WAIT_S) how the phone leg went, so
@@ -567,10 +596,10 @@ class Call:
         """--sip: ring each number until one answers; that call carries the audio
         until either side ends it."""
         what = {1: "a possible fall", 2: "an S O S"}.get(kind, "an alert")
-        text = (f"SafeNet alert. Wearable {wearable} reported {what}. "
+        text = (f"SafeNet alert. {self.wearer(wearable)} reported {what}. "
                 f"Connecting you to them now. Speak normally.")
         tw = self.twilio
-        numbers = self.numbers()
+        numbers = self.numbers(wearable)
 
         def ours():
             with self.lock:
@@ -583,8 +612,13 @@ class Call:
             """The wearable's call ended before anyone answered."""
             self.voice_state(wearable, stream, "cancelled" if self.end_phase == 5 else "failed")
 
+        if not numbers:
+            print(f"phone: nobody to call for wearable {wearable}: add their family's numbers "
+                  f"on the dashboard", flush=True)
+            self.voice_state(wearable, stream, "failed")  # the alerter logs it too
+            return
         for rnd in range(1, max(self.rounds, 1) + 1):
-            for to in numbers or ["(nobody)"]:
+            for to in numbers:
                 if not ours():
                     gone()
                     return
@@ -663,6 +697,11 @@ def main():
     ap.add_argument("--rounds", type=int, default=3, help="--sip: times through TWILIO_TO")
     ap.add_argument("--numbers-file", default="voice_numbers.txt",
                     help="--sip: which TWILIO_TO numbers to ring, in order (see numbers())")
+    ap.add_argument("--contacts", default=sn_contacts.DEFAULT_PATH,
+                    help="--sip: each wearer's family numbers (tools/sn_contacts.py)")
+    ap.add_argument("--names", default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                    "..", "safenet_names.json"),
+                    help="--sip: wearer names, as the dashboard keeps them")
     ap.add_argument("--state-file", default="logs/voice_state.json",
                     help="--sip: phone-leg state for tools/sn_alert.py (SN_VOICE_WAIT_S)")
     ap.add_argument("--voice", default=os.environ.get("SN_CALL_VOICE", "alice"),

@@ -97,7 +97,7 @@ Fill in:
 | `SN_PORT` | `/dev/serial/by-id/<the name from 1.4>` |
 | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` | console.twilio.com, main page |
 | `TWILIO_FROM` | your Twilio number, `+1` and 10 digits |
-| `TWILIO_TO` | number(s) to call, comma-separated. Trial account: verify them first (Phone Numbers → Verified Caller IDs) |
+| `TWILIO_TO` | the site's number(s), comma-separated: called for a wearer with no family numbers of their own (or always, per wearer). Each wearer's family numbers are set on the dashboard with the setup PIN (`python3 tools/sn_contacts.py pin`), kept in `~/.safenet/contacts.json`. Trial account: verify every number first (Phone Numbers → Verified Caller IDs) |
 | `NTFY_TOPIC` | the ntfy topic subscribed to in the ntfy app |
 | `SN_DASH_URL` | `http://<pi-ip>:8080/`, opened when the push is tapped |
 
