@@ -100,6 +100,7 @@ Fill in:
 | `TWILIO_TO` | the site's number(s), comma-separated: called for a wearer with no family numbers of their own (or always, per wearer). Each wearer's family numbers are set on the dashboard with the setup PIN (`python3 tools/sn_contacts.py pin`), kept in `~/.safenet/contacts.json`. Trial account: verify every number first (Phone Numbers → Verified Caller IDs) |
 | `NTFY_TOPIC` | the ntfy topic subscribed to in the ntfy app |
 | `SN_DASH_URL` | `http://<pi-ip>:8080/`, opened when the push is tapped |
+| `SN_PUBLIC_URL` | the tunnel's `https://safenet.<domain>` (Part 4): the webhook base in the dashboard's Phone app QR code (Setup tab). Empty = `http://<pi-ip>:8080`, same Wi-Fi only |
 
 Type the token straight into this file. Don't paste it into chats or commits;
 if it ever leaks, rotate it in the Twilio console (Account → API keys & tokens).
@@ -268,8 +269,11 @@ The Pi only dials out, so the campus network and its changing IP don't matter.
 2. **Token** (on the Pi, in your own terminal):
    `mkdir -p ~/.config/safenet && (umask 077; openssl rand -hex 24 > ~/.config/safenet/phone-token)`.
    The dashboard reads it on every request; no file = the path is off.
+   The dashboard's Phone app QR code (Setup tab, setup PIN) creates this file the
+   same way if it is missing.
 3. **App:** webhook `https://safenet.<domain>/phone/<token>`, company ID `FFFE` for
-   bench builds. **Test alert** should log "Relay phone test for Wearable N: OK".
+   bench builds. Or scan the QR code on the dashboard's Setup tab
+   (Phone app card): it fills in the webhook, company, site and wearers. **Test alert** should log "Phone test received from the relay app (Wearable N)" in the dashboard's System tab.
 4. **Check:** `curl -X POST https://safenet.<domain>/phone/wrong` gets the
    dashboard's 404 page, and `https://safenet.<domain>/state` gets Cloudflare's 404.
 
