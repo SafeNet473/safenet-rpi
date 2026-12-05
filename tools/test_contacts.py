@@ -221,7 +221,7 @@ os.remove(CF)
 code, why = post("/wearer/calls", good)
 check(f"no PIN set -> 409 with how to set one ({why})", code == 409 and "sn_contacts.py pin" in why)
 check("page says no PIN", not snap()["contacts"]["pin_set"])
-check("page has the wearers section", b"Wearers and who to call" in urllib.request.urlopen(base + "/", timeout=5).read())
+check("page has the family contacts form", b"Family contacts" in urllib.request.urlopen(base + "/app.js", timeout=5).read())
 
 srv.shutdown()
 tw.shutdown()

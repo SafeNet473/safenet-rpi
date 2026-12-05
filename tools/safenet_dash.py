@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""SafeNet walk-test dashboard.
+"""SafeNet caregiver dashboard.
 
-Reads the root ESP's console (safenet-root) and serves a live page:
-where each wearable is, the health of every anchor's mesh link, and every
-message the root receives. Open it in a browser on this PC, or on a phone on
+Reads the root ESP's console (safenet-root) and serves a live page: one card
+per resident (wearable) with where they are and whether they need help, a
+full-screen alert for a new fall or SOS, guided setup, and a System tab with
+the health of every anchor's mesh link and every message the root receives.
+Open it in a browser on this PC, a tablet at the nurse station, or a phone on
 the same network.
+
+The page is static files in tools/dash/ (index.html, app.css, app.js and a
+vendored QR generator), served as they are: no build step, nothing fetched
+from the internet. It polls GET /state every 0.7 s.
 
 Standard library only. Usage:
     python3 tools/safenet_dash.py                  # the only /dev/ttyUSB* port
@@ -60,6 +66,23 @@ Pi; 5 wrong PINs lock the form for 5 minutes). A fall calls that wearer's
 family, plus the site-wide TWILIO_TO as their setting says (only when they
 have no numbers / also / never). The page only ever gets numbers masked.
 
+Reminders: the resident's panel has Send reminder buttons (meds, phone,
+nurse station). POST /remind/<wid> {"id": 1|2|3} types "remind <wid> <id>" on
+the root console; the root answers REMIND ... sent, then REMINDACK (the
+wearable played it) or REMINDFAIL (no ack in 60 s), which the page shows as
+wearables[].remind {id, seq, status, t}: status requested / sent / played /
+failed, t the wall-clock time of the last change.
+
+Calls: CALL NO_VOICE means the alert went out but the voice link is too weak
+for a call: final for the call (call.final), while the alert stays open.
+
+Phone app QR (Setup tab): GET /setup/phone-qr?pin=<setup PIN> returns
+{"uri": "safenet://setup?u=..&c=..&s=..&w=.."} for the Android relay app: the
+webhook URL with the phone token (created if missing), the site's company ID
+and name (~/.safenet/provisioning.json) and the wearers. The webhook's base is
+$SN_PUBLIC_URL (the Cloudflare tunnel's https://safenet.<domain>), else
+http://<this machine's LAN IP>:<http port>. Same PIN lockout as the numbers.
+
 Everything the root prints is also saved to logs/raw/walk_<date>.log with
 the PC's wall-clock time, for the write-up.
 
@@ -77,6 +100,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -86,6 +110,7 @@ import termios
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote, urlsplit
 
 import sn_alert
 import sn_contacts
@@ -100,8 +125,24 @@ MAC_RE = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
 # the path is off.
 PHONE_TOKEN_PATH = os.environ.get("SN_PHONE_TOKEN_FILE") or os.path.expanduser("~/.config/safenet/phone-token")
 PHONE_KINDS = {"FALL", "SOS", "CANCEL"}
+# The site's company ID and name (provision/safenet_provision.py's registry).
+REGISTRY_PATH = os.path.expanduser(os.environ.get("SN_REGISTRY", "~/.safenet/provisioning.json"))
+# The page: static files, served as they are.
+DASH_DIR = os.path.join(HERE, "dash")
+STATIC_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+                ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml",
+                ".png": "image/png", ".ico": "image/x-icon"}
+# Call phases after which there is no call any more. NO_VOICE: the alert went
+# out but the voice link is too weak; the alert itself stays open.
+CALL_FINAL = {"ENDED", "CANCELLED", "NO_CALL", "NO_VOICE"}
+# Reminder clips the page can send (the same numbers on the wire and the root
+# console; 16 = NO_VOICE is the root's own, during an alarm).
+REMIND_IDS = {1: "meds", 2: "phone", 3: "station"}
 
-PIN_TRIES, PIN_LOCK_S = 5, 300  # wrong setup PINs before a lock, and its length
+PIN_TRIES, PIN_LOCK_S = 5, 300
+# The phone page (/setup/phone?k=) for cameras that won't open a safenet://
+# link: its key is issued by the PIN-protected /setup/phone-qr, lasts this long.
+PAGE_KEY_S = 600  # wrong setup PINs before a lock, and its length
 
 # Anchor ESPs from the board inventory; HELLO/ATTACH lines override this.
 KNOWN = {
@@ -160,7 +201,10 @@ def load_names(path):
     except (OSError, ValueError) as e:
         print(f"ignoring {path}: {e}", file=sys.stderr)
         d = {}
+    # anchor_rooms (anchor ID -> room) is for sn_pc_call.py, which knows the
+    # anchor's ID but not its MAC; rooms (MAC -> room) is the page's own.
     return {"rooms": {k.lower(): str(v) for k, v in d.get("rooms", {}).items()},
+            "anchor_rooms": {str(k): str(v) for k, v in d.get("anchor_rooms", {}).items()},
             "wearables": {str(k): str(v) for k, v in d.get("wearables", {}).items()}}
 
 
@@ -195,6 +239,9 @@ class State:
         self.contacts = sn_contacts.DEFAULT_PATH  # each wearer's family numbers
         self.site_numbers = []  # TWILIO_TO: never sent to the page unmasked
         self.pin_fails, self.pin_locked_until = 0, 0.0
+        self.registry_path = REGISTRY_PATH  # site company ID and name, for the phone QR
+        self.http_port = 8080                # for the phone QR's fallback webhook URL
+        self.page_keys = {}                  # /setup/phone key -> (uri, expiry)
 
     def wearer_event(self, w, seq, kind, source, extra=None):
         """A wearable's new event_seq, from the root (ALERT, once per relaying
@@ -271,11 +318,19 @@ class State:
             self.event(kind, text)
 
     def set_room(self, mac, room):
+        """Name the room of the anchor with this MAC (empty clears it). Also kept
+        by anchor ID in anchor_rooms, for the call bridge, when the ID is known."""
         with self.lock:
+            a = self.anchors.get(mac)
+            aid = (a["id"] if a else None) or KNOWN.get(mac)
             if room:
                 self.names["rooms"][mac] = room
+                if aid and aid != 255:
+                    self.names["anchor_rooms"][str(aid)] = room
             else:
                 self.names["rooms"].pop(mac, None)
+                if aid:
+                    self.names["anchor_rooms"].pop(str(aid), None)
             save_names(self.names_path, self.names)
 
     def set_wearer(self, wid, name):
@@ -410,7 +465,7 @@ class State:
                 if kind == "MOVE":
                     w["moves"] += 1
                 w.update(anchor=aid, state="attached", cnt=int(kv["cnt"]),
-                         rssi=int(kv["rssi"]), since=now)
+                         rssi=int(kv["rssi"]), since=now, seen=now)
                 if kind == "MOVE":
                     self.event("move", f"Wearable {kv['w']} moved Anchor {kv['a'].replace('->', ' → Anchor ')}"
                                f"  ({kv['rssi']} dBm)")
@@ -432,7 +487,7 @@ class State:
                     self.anchor(kv["mac"])["id"] = aid
                     if what == "MOVED":
                         w["moves"] += 1
-                    w.update(anchor=aid, state="attached", rssi=int(kv["rssi"]), since=now)
+                    w.update(anchor=aid, state="attached", rssi=int(kv["rssi"]), since=now, seen=now)
                     if what == "MOVED":
                         self.event("move", f"Wearable {kv['w']} moved Anchor {kv['from']} → Anchor {aid}  ({kv['rssi']} dBm)")
                     else:
@@ -442,6 +497,7 @@ class State:
                 w = self.wearables.setdefault(kv["w"], {"moves": 0})
                 heard = w.setdefault("heard", {})
                 heard[kv["a"]] = {"avg": int(kv["avg"]), "n": int(kv["n"]), "wall": now}
+                w["seen"] = now
                 if "state" not in w:
                     # Located before this dashboard started: no LOC line will come
                     # until it moves, so place it where it is heard for now.
@@ -479,7 +535,7 @@ class State:
                     w = self.wearables.setdefault(kv["w"], {"moves": 0})
                     w.setdefault("state", "attached")
                     w.setdefault("anchor", aid)
-                    w["since"] = now
+                    w["since"] = w["seen"] = now
             elif kind == "ALERTAT":
                 # The root's verdict on where it happened; the first ALERT is only mesh timing.
                 aid = int(kv["a"])
@@ -492,14 +548,22 @@ class State:
                 self.event("msg", "Message " + m["rest"])
             elif kind == "CALL" and "w" in kv:
                 # Phase changes of a voice call (sn_calls_root.c).
+                # NO_VOICE (alert sent, voice link too weak) is final for the
+                # call, but the alert stays open until someone acknowledges it.
                 phase = m["rest"].split()[0]
                 w = self.wearables.setdefault(kv["w"], {"moves": 0})
                 w["call"] = {"phase": phase, "anchor": int(kv.get("a", 0)), "stream": kv.get("stream"),
-                             "kind": kv.get("kind"), "wall": now, "stat": {}}
+                             "kind": kv.get("kind"), "wall": now, "stat": {},
+                             "final": phase in CALL_FINAL}
                 where = f" at Anchor {kv['a']}" if kv.get("a", "0") != "0" else ""
-                self.event("bad" if phase in ("REPAIRING", "NO_CALL") else "call",
-                           f"Call {phase}: Wearable {kv['w']}{where}"
-                           + (f" (reason {kv['reason']})" if kv.get("reason", "0") != "0" else ""))
+                if phase == "NO_VOICE":
+                    self.event("bad", f"No voice link to Wearable {kv['w']}{where}: "
+                                      "help was told, but no call is possible. Go in person."
+                               + (f" (reason {kv['reason']})" if kv.get("reason", "0") != "0" else ""))
+                else:
+                    self.event("bad" if phase in ("REPAIRING", "NO_CALL") else "call",
+                               f"Call {phase}: Wearable {kv['w']}{where}"
+                               + (f" (reason {kv['reason']})" if kv.get("reason", "0") != "0" else ""))
             elif kind == "CALLSTAT" and "w" in kv:
                 c = self.wearables.get(kv["w"], {}).get("call")
                 if c and c.get("stream") == kv.get("stream"):
@@ -507,19 +571,46 @@ class State:
                                  if k in kv}
             elif kind == "REMOTE":
                 self.event("call", "Root: " + m["rest"])
+            elif kind in ("REMIND", "REMINDACK", "REMINDFAIL") and "w" in kv:
+                self.remind_line(kind, kv, now)
 
-    def worn(self, wid, w, worn, now):
-        """Track worn / not worn from SIGHT lines. Several anchors report each
-        window, so this runs a few times a second; only changes count."""
-        w["worn_wall"] = now
-        if w.get("worn") != worn:
-            w["worn"], w["worn_change"] = worn, now
-        if not worn and not w.get("off_logged") and now - w["worn_change"] >= self.not_worn_s:
-            w["off_logged"] = True
-            self.event("worn", f"Wearable {wid} not worn for {self.not_worn_s:.0f} s")
-        elif worn and w.get("off_logged"):
-            w["off_logged"] = False
-            self.event("worn", f"Wearable {wid} worn again")
+    def remind(self, wid, rid):
+        """Send reminder rid (REMIND_IDS) to wearable wid. Call under self.lock.
+        False if the root isn't connected."""
+        ok = self.command(f"remind {wid} {rid}")
+        if ok:
+            w = self.wearables.setdefault(str(wid), {"moves": 0})
+            w["remind"] = {"id": rid, "seq": None, "status": "requested", "t": time.time()}
+            self.event("msg", f"Reminder ({REMIND_IDS.get(rid, rid)}) to Wearable {wid}: sending")
+        else:
+            self.event("bad", "Root not connected: reminder not sent")
+        return ok
+
+    def remind_line(self, kind, kv, now):
+        """REMIND w= id= seq= sent / REMINDACK w= seq= a= / REMINDFAIL w= seq=."""
+        wid = kv["w"]
+        w = self.wearables.setdefault(wid, {"moves": 0})
+        r = w.get("remind")
+        seq = int(kv["seq"]) if "seq" in kv else None
+        if kind == "REMIND":
+            rid = int(kv.get("id", 0))
+            w["remind"] = {"id": rid, "seq": seq, "status": "sent", "t": now}
+            self.event("msg", f"Reminder ({REMIND_IDS.get(rid, rid)}) to Wearable {wid} sent (seq {seq})")
+            return
+        if not r or (r.get("seq") is not None and r["seq"] != seq):
+            # An ack or a failure for a reminder this page didn't see go out
+            # (the dashboard restarted, or an older one): log it only.
+            self.event("msg", f"Reminder seq {seq} to Wearable {wid}: "
+                              + ("played" if kind == "REMINDACK" else "not acknowledged"))
+            return
+        what = REMIND_IDS.get(r["id"], r["id"])
+        if kind == "REMINDACK":
+            r.update(seq=seq, status="played", t=now, a=int(kv["a"]) if "a" in kv else None)
+            self.event("msg", f"Reminder ({what}) played on Wearable {wid}"
+                              + (f" (via Anchor {kv['a']})" if "a" in kv else ""))
+        else:
+            r.update(seq=seq, status="failed", t=now)
+            self.event("bad", f"Reminder ({what}) to Wearable {wid} not acknowledged in 60 s")
 
     def worn(self, wid, w, worn, now):
         """Touch state from a SIGHT. Anchors close their 1 s windows at different
@@ -569,7 +660,8 @@ class State:
                     for a in sorted(self.anchors.values(), key=lambda a: (a["id"] or 99, a["mac"]))
                 ],
                 "wearables": [
-                    dict(w, id=k, age=now - w["since"],
+                    dict(w, id=k, age=now - w["since"], seen_age=now - w.get("seen", w["since"]),
+                         remind=dict(w["remind"]) if w.get("remind") else None,
                          worn_for=now - w["worn_change"] if "worn_change" in w else None,
                          worn_fresh="worn_wall" in w and now - w["worn_wall"] < 5,
                          batt_fresh="batt" in w and now - w["batt"]["wall"] < 30,
@@ -590,6 +682,8 @@ class State:
     def snapshot_all(self):
         s = self.snapshot()
         s["setup"] = self.setup.snapshot() if self.setup else {"ok": False, "why": "off", "boards": []}
+        company, name = load_site(self.registry_path)
+        s["site"] = {"company": f"0x{company:04X}", "name": name} if company else None
         with self.lock:
             wids = set(self.wearables) | set(self.names["wearables"])
         try:
@@ -597,6 +691,59 @@ class State:
         except Exception as e:  # never break the page over the contacts file
             s["contacts"] = {"wearables": {}, "site": [], "pin_set": False, "error": str(e)}
         return s
+
+
+def phone_token(path=None):
+    """The relay phone's webhook token, created (as the deploy README's
+    openssl line would: folder 700, file 600) if there is none yet."""
+    path = path or PHONE_TOKEN_PATH
+    try:
+        with open(path) as f:
+            tok = f.read().strip()
+        if len(tok) >= 16:
+            return tok
+    except FileNotFoundError:
+        pass
+    os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+    tok = secrets.token_urlsafe(32)
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(tok + "\n")
+    os.chmod(path + ".tmp", 0o600)
+    os.replace(path + ".tmp", path)
+    return tok
+
+
+def load_site(path):
+    """(company, name) from provisioning.json, or (0, "") without a site."""
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return int(d.get("company", 0)), str(d.get("name", ""))
+    except FileNotFoundError:
+        return 0, ""
+    except (OSError, ValueError, TypeError) as e:
+        print(f"ignoring {path}: {e}", file=sys.stderr)
+        return 0, ""
+
+
+def public_base(http_port=8080):
+    """Where the phone reaches this dashboard: $SN_PUBLIC_URL, else the LAN IP."""
+    env = os.environ.get("SN_PUBLIC_URL", "").strip()
+    if env:
+        return env.rstrip("/")
+    ips = lan_ips()
+    return f"http://{ips[0] if ips else '127.0.0.1'}:{http_port}"
+
+
+def phone_setup_uri(base, token, company, site, wearers):
+    """safenet://setup?u=<webhook URL>&c=<company hex>&s=<site>&w=<wid>:<name>,...
+    (the contract with the Android app). wearers: {wid: name}, in ID order."""
+    enc = lambda x: quote(str(x), safe="")
+    ws = ",".join(f"{int(wid)}:{enc(name)}"
+                  for wid, name in sorted(wearers.items(), key=lambda kv: int(kv[0])))
+    return (f"safenet://setup?u={enc(base.rstrip('/') + '/phone/' + token)}"
+            f"&c={company:04X}&s={enc(site)}&w={ws}")
 
 
 def reader(state, log, auto_port):
@@ -644,280 +791,20 @@ def reader(state, log, auto_port):
             time.sleep(1)
 
 
-PAGE = r"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SafeNet Walk Test</title>
-<style>
-:root{--bg:#f6f7f9;--card:#fff;--fg:#1b1e23;--mut:#6b7280;--line:#e5e7eb;
---ok:#15803d;--okb:#dcfce7;--warn:#a16207;--warnb:#fef3c7;--bad:#b91c1c;--badb:#fee2e2;--acc:#1d4ed8}
-@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b21;--fg:#e8eaed;--mut:#9aa0a6;
---line:#2a2f37;--ok:#4ade80;--okb:#12351f;--warn:#fbbf24;--warnb:#3a2e0b;--bad:#f87171;--badb:#3d1414;--acc:#7aa2ff}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);
-font:15px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-main{max-width:1100px;margin:0 auto;padding:16px}
-h1{font-size:18px;margin:0}h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:20px 0 8px}
-.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
-.mut{color:var(--mut)}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
-.banner{margin-top:12px;padding:14px 16px;border-radius:10px;font-weight:600;font-size:17px}
-.ok{background:var(--okb);color:var(--ok)}.warn{background:var(--warnb);color:var(--warn)}.bad{background:var(--badb);color:var(--bad)}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px}
-.where{font-size:30px;font-weight:700;margin:4px 0}
-.pill{display:inline-block;padding:2px 8px;border-radius:99px;font-size:12px;font-weight:600}
-.row{display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px dashed var(--line)}.row:last-child{border:0}
-.anc{border-left:5px solid var(--line)}.anc.ok{border-left-color:var(--ok);background:var(--card);color:var(--fg)}
-.anc.warn{border-left-color:var(--warn);background:var(--card);color:var(--fg)}.anc.bad{border-left-color:var(--bad);background:var(--card);color:var(--fg)}
-.anc h3{margin:0 0 2px;font-size:16px;display:flex;justify-content:space-between;align-items:center}
-.room{width:100%;border:1px solid var(--line);background:transparent;color:var(--fg);border-radius:6px;padding:3px 6px;margin:4px 0 8px;font:inherit}
-.meter{height:8px;border-radius:4px;background:var(--line);overflow:hidden;margin:6px 0}
-.meter i{display:block;height:100%}
-.log{max-height:420px;overflow:auto}.ev{display:flex;gap:10px;padding:4px 0;border-bottom:1px solid var(--line)}
-.ev .t{flex:none;width:64px}.k-move,.k-attach{color:var(--acc);font-weight:600}.k-detach{color:var(--mut)}
-.k-bad{color:var(--bad);font-weight:600}.k-stale,.k-dup{color:var(--warn)}.k-root,.k-mesh{color:var(--ok)}
-.k-call{color:var(--acc)}.k-worn{color:var(--warn)}
-#fall{position:fixed;inset:0;z-index:9;display:none;align-items:center;justify-content:center;padding:16px;
-background:rgba(127,0,0,.55);animation:pulse 1s ease-in-out infinite alternate}
-@keyframes pulse{from{background:rgba(127,0,0,.4)}to{background:rgba(185,28,28,.75)}}
-#fall .box{background:var(--card);color:var(--fg);border:4px solid var(--bad);border-radius:14px;padding:22px;
-max-width:520px;width:100%;text-align:center;box-shadow:0 10px 40px rgba(0,0,0,.4)}
-#fall .big{font-size:34px;font-weight:800;color:var(--bad);margin:0 0 6px}
-#fall .loc{font-size:26px;font-weight:700;margin:8px 0}
-#fall button{font-size:20px;padding:12px 22px;margin-top:14px;background:var(--bad);color:#fff;border:0;border-radius:10px}
-.k-fall{color:var(--bad);font-weight:800}
-.k-call{color:var(--acc);font-weight:600}
-.k-worn{color:var(--warn)}.k-batt{color:var(--acc)}
-.calls{display:flex;gap:8px;margin-top:8px}.calls button{flex:1;padding:8px}
-.setup{border-left:5px solid var(--acc)}.setup.done{border-left-color:var(--ok)}.setup.bad{border-left-color:var(--bad)}
-.setup .big{font-size:20px;font-weight:700;margin:2px 0 6px}.setup .steps{font-size:13px;margin:6px 0 0;padding-left:18px}
-.wr input,.wr textarea,.wr select{width:100%;border:1px solid var(--line);background:transparent;color:var(--fg);border-radius:6px;padding:6px 8px;margin:4px 0;font:inherit;box-sizing:border-box}
-.wr textarea{min-height:64px}
-.setup input{width:100%;border:1px solid var(--line);background:transparent;color:var(--fg);border-radius:6px;padding:6px 8px;margin:6px 0;font:inherit}
-.setup .go{width:100%;padding:10px;font-weight:700;background:var(--acc);color:#fff;border:0;border-radius:8px}
-button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;padding:4px 10px;cursor:pointer}
-</style></head><body><main>
-<div class="top"><h1>SafeNet walk test</h1>
-<div><span id="root" class="mut mono"></span> <button id="snd">🔕 sound off</button></div></div>
-<div id="notify" class="mut" style="font-size:13px;margin-top:4px"></div>
-<div id="banner" class="banner">Waiting for the root…</div>
-<div id="fall" role="alertdialog" aria-live="assertive"><div class="box">
-<div id="falltitle" class="big">⚠ FALL DETECTED</div><div id="fallwho" class="mut"></div><div id="fallloc" class="loc"></div>
-<div id="fallage" class="mut"></div><div id="fallmore" class="mut"></div>
-<button id="fallack">Acknowledge — I'm going</button></div></div>
-<div id="setupwrap" style="display:none"><h2>Set up new boards</h2><div id="setup" class="grid"></div></div>
-<h2>Falls</h2><div id="falls" class="card"></div>
-<h2>Wearables</h2><div id="wear" class="grid"></div>
-<h2>Wearers and who to call</h2><div class="mut" id="callnote" style="margin:-4px 0 8px"></div><div id="wearers" class="grid"></div>
-<h2>Anchors (mesh health)</h2><div id="anc" class="grid"></div>
-<h2>Messages at the root</h2><div class="card log" id="log"></div>
-<p class="mut" style="font-size:12px">Link RSSI: green ≥ −70 dBm, yellow ≥ −80, red below (a hop stops being usable
-around −83). HELLO every 3 s: yellow after 5 s, LOST after 10 s. Type a room name under each anchor; it is saved on the dashboard for every phone and used in the alert call.</p>
-</main><script>
-const $=id=>document.getElementById(id);
-let sound=false, lastBad=new Set(), actx=null;
-try{sound=localStorage.getItem('snd')==='1'}catch(e){}
-function sndLabel(){$('snd').textContent=sound?'🔔 sound on':'🔕 sound off'}sndLabel();
-$('snd').onclick=()=>{sound=!sound;try{localStorage.setItem('snd',sound?'1':'0')}catch(e){}
- if(sound&&!actx)actx=new (window.AudioContext||window.webkitAudioContext)();sndLabel()};
-function beep(f){if(!sound||!actx)return;const o=actx.createOscillator(),g=actx.createGain();
- o.frequency.value=f;o.connect(g);g.connect(actx.destination);g.gain.value=.15;o.start();o.stop(actx.currentTime+.25)}
-let rooms={},wnames={};
-function room(mac){return rooms[mac]||''}
-function saveRoom(mac,name){rooms[mac]=name;return fetch('room',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mac,name})}).catch(()=>{})}
-// Room names used to live in each browser: hand them to the server once.
-function migrateRooms(s){try{for(const a of s.anchors){const old=localStorage.getItem('room:'+a.mac);
- if(old&&!s.rooms[a.mac])saveRoom(a.mac,old);if(old)localStorage.removeItem('room:'+a.mac)}}catch(e){}}
-function wlabel(id){return wnames[id]?`${wnames[id]} (Wearable ${id})`:`Wearable ${id}`}
-function label(id,mac){const r=room(mac);return (id?'Anchor '+id:mac)+(r?' · '+r:'')}
-function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
-function health(a){
- const age=a.hello_age;
- if(!a.connected&&(age===null||age>10))return['bad','LOST'];
- if(age===null)return['warn','no HELLO yet'];
- if(age>10)return['bad','LOST'];
- if(age>5)return['warn','late'];
- if(a.rssi!==null&&a.rssi<-80)return['bad','weak link'];
- if(a.rssi!==null&&a.rssi<-70)return['warn','fair link'];
- if(a.q>0)return['warn','backlog'];
- return['ok','healthy'];}
-function meter(r){if(r===null)return'';const p=Math.max(0,Math.min(100,(r+95)/50*100));
- const c=r>=-70?'var(--ok)':r>=-80?'var(--warn)':'var(--bad)';return`<div class="meter"><i style="width:${p}%;background:${c}"></i></div>`}
-function mmss(s){s=Math.max(0,Math.floor(s));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')}
-// Touch sensor: green "worn", or "not worn" with a timer since it came off
-// (yellow, red after not_worn_s). Nothing for wearables without the sensor;
-// "—" while no anchor hears it (in a call, or out of range).
-function wornRow(w,limit){if(w.worn===undefined||w.worn===null)return'';
- if(!w.worn_fresh)return`<div class="row"><span>Worn</span><span class="mut">— (last: ${w.worn?'worn':'not worn'})</span></div>`;
- if(w.worn)return`<div class="row"><span>Worn</span><span class="pill ok">worn</span></div>`;
- return`<div class="row"><span>Worn</span><span class="pill ${w.worn_for>=limit?'bad':'warn'}">not worn · ${mmss(w.worn_for)}</span></div>`}
-// Battery: level, voltage and charger state. Yellow at or below low_batt_pct, red at
-// half of it (on battery only); "—" while no anchor hears it.
-function battRow(w,low){const b=w.batt;if(!b)return'';
- if(!w.batt_fresh)return`<div class="row"><span>Battery</span><span class="mut">— (last: ${b.pct} %)</span></div>`;
- const v=(b.mv/1000).toFixed(2)+' V';
- if(b.chg==='fault')return`<div class="row"><span>Battery</span><span class="pill bad">charger fault · ${v}</span></div>`;
- const cls=b.chg!=='discharging'?'ok':b.pct<=low/2?'bad':b.pct<=low?'warn':'ok';
- const tag=b.chg==='charging'?' · charging':b.chg==='full'?' · full':'';
- return`<div class="row"><span>Battery</span><span><span class="mut">${v}</span> <span class="pill ${cls}">${b.pct} %${tag}</span></span></div>`}
-function ago(s){return s===null||s===undefined?'—':s<60?s.toFixed(0)+' s':(s/60).toFixed(1)+' min'}
-let editing=false;
-async function tick(){
- let s;try{s=await (await fetch('state')).json()}catch(e){$('banner').className='banner bad';$('banner').textContent='Dashboard server not reachable';return}
- rooms=s.rooms||{};wnames=s.wnames||{};migrateRooms(s);
- $('notify').textContent='Alerts: '+(s.notify||'off');
- $('root').textContent=`${s.port} · ${s.serial_ok?'connected':'NOT connected'} · last line ${ago(s.line_age)} ago · rx ${s.stat.rx||0} dup ${s.stat.dup||0} stale ${s.stat.stale||0}`;
- // banner
- const hs=s.anchors.map(a=>[a,health(a)]);const bad=hs.filter(x=>x[1][0]==='bad'),warn=hs.filter(x=>x[1][0]==='warn');
- let cls='ok',txt=`Mesh healthy · ${hs.length} anchor${hs.length==1?'':'s'} reporting`;
- if(!s.serial_ok||s.line_age===null||s.line_age>12){cls='bad';txt='Root silent: check the root ESP and its USB cable'}
- else if(!hs.length){cls='warn';txt='Root is up, no anchors heard yet'}
- else if(bad.length){cls='bad';txt=bad.map(x=>`${label(x[0].id,x[0].mac)}: ${x[1][1]}`).join(' · ')+' — move it closer to the root or to another anchor'}
- else if(warn.length){cls='warn';txt=warn.map(x=>`${label(x[0].id,x[0].mac)}: ${x[1][1]}`).join(' · ')}
- $('banner').className='banner '+cls;$('banner').textContent=txt;
- const nowBad=new Set(bad.map(x=>x[0].mac));for(const m of nowBad)if(!lastBad.has(m))beep(330);lastBad=nowBad;
- // wearables. In a call the wearable stops beaconing: the root locates it by the
- // call's link instead, at the RSSI last heard before the call.
- const inCall=w=>w.call&&['LIVE','REPAIRING','GRACE'].includes(w.call.phase);
- $('wear').innerHTML=s.wearables.length?s.wearables.map(w=>{const mac=(s.anchors.find(a=>a.id===w.anchor)||{}).mac;
-  return`<div class="card"><div class="mut">${esc(wlabel(w.id))}</div>
-  <div class="where">${w.state==='attached'?esc(label(w.anchor,mac))+(inCall(w)?' (in call)':''):w.state==='lost'?'not heard by any anchor':'not connected'}</div>
-  <div class="row"><span>State</span><span class="pill ${w.state==='attached'?'ok':'warn'}">${w.state}</span></div>
-  ${wornRow(w,s.not_worn_s)}
-  ${battRow(w,s.low_batt_pct)}
-  <div class="row"><span>RSSI at anchor</span><span>${w.rssi??'—'} dBm${inCall(w)?' (before the call)':''}</span></div>
-  <div class="row"><span>Heard by</span><span>${w.heard&&w.heard.length?w.heard.map(h=>`A${esc(h.a)} ${h.avg} dBm`).join(', '):'—'}</span></div>
-  <div class="row"><span>Since</span><span>${ago(w.age)}</span></div>
-  <div class="row"><span>Moves</span><span>${w.moves}</span></div>${callRow(w)}
-  <div class="calls"><button data-call="${esc(w.id)}">📞 Call</button><button data-end="${esc(w.id)}">End call</button></div></div>`}).join(''):'<div class="card mut">No wearable seen yet. Power-cycle it near an anchor.</div>';
- // anchors (don't redraw while typing a room name)
- if(!editing){$('anc').innerHTML=hs.map(([a,[c,t]])=>`<div class="card anc ${c}">
-  <h3><span>${a.id?'Anchor '+a.id:'Anchor ?'}</span><span class="pill ${c}">${t}</span></h3>
-  <div class="mut mono">${a.mac}</div>
-  <input class="room" data-mac="${a.mac}" placeholder="room…" value="${esc(room(a.mac))}">
-  <div class="row"><span>Link to parent</span><span>${a.rssi??'—'} dBm</span></div>${meter(a.rssi)}
-  <div class="row"><span>Last HELLO</span><span>${ago(a.hello_age)} ago</span></div>
-  <div class="row"><span>Mesh layer</span><span>${a.layer??'—'}${a.layer>2?' (via another anchor)':''}</span></div>
-  <div class="row"><span>Queued / missed / drops</span><span>${a.q} / ${a.gaps} / ${a.disconnects}</span></div>
-  <div class="row"><span>nRF frames ok / bad</span><span>${a.uok} / ${a.ubad}</span></div>
-  <div class="row"><span>Uptime</span><span>${ago(a.up)}</span></div></div>`).join('')||'<div class="card mut">No anchors yet.</div>';
-  document.querySelectorAll('.room').forEach(i=>{i.onfocus=()=>editing=true;
-   i.onblur=()=>{editing=false;const v=i.value.trim();if(v!==room(i.dataset.mac))saveRoom(i.dataset.mac,v)};
-   i.onkeydown=e=>{if(e.key==='Enter')i.blur()}});}
- // log
- $('log').innerHTML=s.events.map(e=>`<div class="ev"><span class="t mut mono">${new Date(e.wall*1000).toLocaleTimeString()}</span>
-  <span class="k-${e.kind}">${esc(e.text)}</span></div>`).join('')||'<span class="mut">Nothing yet.</span>';
- if(s.events.length&&s.events[0].kind==='move'&&s.events[0].wall>(window._lm||0)){window._lm=s.events[0].wall;beep(880)}
- falls(s);
- setup(s.setup||{});
- wearers(s);
-}
-// Wearers: a name (anyone) and their family's numbers (setup PIN), sn_contacts.py.
-let wrEditing=false,wrOpen={};
-const SITE_LIST={if_empty:'Site list only if no family numbers',also:'Family, then the site list',never:'Family only'};
-function wearers(s){const c=s.contacts||{wearables:{}};if(wrEditing)return;
- const ids=[...new Set([...s.wearables.map(w=>String(w.id)),...Object.keys(c.wearables||{}),...Object.keys(wnames)])]
-  .sort((a,b)=>a-b);
- $('callnote').textContent=(c.pin_set?'':'Numbers can be changed once a setup PIN is set on the Pi (python3 tools/sn_contacts.py pin). ')+
-  `Site list: ${c.site&&c.site.length?c.site.join(', '):'none'}.`;
- $('wearers').innerHTML=ids.map(id=>{const w=(c.wearables||{})[id]||{numbers:[],site_list:'if_empty',calls:c.site||[]};
-  const open=wrOpen[id];
-  return`<div class="card wr"><div class="mut">Wearable ${esc(id)}</div>
-  <input data-wname="${esc(id)}" placeholder="Wearer's name" value="${esc(wnames[id]||'')}">
-  <div class="row"><span>A fall calls</span><span class="${w.calls.length?'':'k-bad'}">${w.calls.length?esc(w.calls.join(' → ')):'nobody!'}</span></div>
-  <div class="mut" style="font-size:12px">${esc(SITE_LIST[w.site_list]||w.site_list)}</div>
-  ${open?`<textarea data-wnums="${esc(id)}" placeholder="One number per line, in calling order, e.g. +17345550101"></textarea>
-  <div class="mut" style="font-size:12px">Now: ${esc(w.numbers.join(', ')||'none')}. Saving replaces them all.</div>
-  <select data-wsite="${esc(id)}">${Object.entries(SITE_LIST).map(([k,v])=>`<option value="${k}"${k===w.site_list?' selected':''}>${esc(v)}</option>`).join('')}</select>
-  <input data-wpin="${esc(id)}" type="password" inputmode="numeric" autocomplete="off" placeholder="Setup PIN">
-  <button class="go" data-wsave="${esc(id)}">Save numbers</button> <button data-wcancel="${esc(id)}">Cancel</button>
-  <div class="k-bad" data-wmsg="${esc(id)}"></div>`
-  :`<button data-wopen="${esc(id)}" style="margin-top:6px">Change numbers</button>`}</div>`}).join('')
-  ||'<div class="card mut">No wearable yet.</div>';
- document.querySelectorAll('#wearers input,#wearers textarea,#wearers select').forEach(i=>{
-  i.onfocus=()=>wrEditing=true;i.onblur=()=>setTimeout(()=>{if(!document.activeElement||!document.activeElement.closest('#wearers'))wrEditing=false},200)});
- document.querySelectorAll('[data-wname]').forEach(i=>{const id=i.dataset.wname;
-  i.onchange=()=>fetch('wearer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:+id,name:i.value.trim()})});
-  i.onkeydown=e=>{if(e.key==='Enter')i.blur()}});
- document.querySelectorAll('[data-wopen]').forEach(b=>b.onclick=()=>{wrOpen[b.dataset.wopen]=1;wearers(s)});
- document.querySelectorAll('[data-wcancel]').forEach(b=>b.onclick=()=>{delete wrOpen[b.dataset.wcancel];wrEditing=false;wearers(s)});
- document.querySelectorAll('[data-wsave]').forEach(b=>b.onclick=async()=>{const id=b.dataset.wsave,q=k=>document.querySelector(`[data-${k}="${id}"]`);
-  const r=await fetch('wearer/calls',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:+id,pin:q('wpin').value,
-   numbers:q('wnums').value.split(/[\n,;]+/).map(x=>x.trim()).filter(Boolean),site_list:q('wsite').value})});
-  if(r.ok){delete wrOpen[id];wrEditing=false;tick()}else q('wmsg').textContent=await r.text()||('error '+r.status)});
-}
-// Guided setup: boards plugged into the Pi's USB (sn_setup.py).
-let setupTyping=false,snames={};
-function stitle(b){const r=b.role?b.role[0].toUpperCase()+b.role.slice(1):'Board';
- return{checking:'Checking a new board…',ready:`New ${b.role||'board'} ready to set up`,other:`${r} from another site`,
-  already:`${r} ${b.new_id} is already set up`,working:`Setting up ${b.role} ${b.new_id??''}…`,
-  done:`✓ ${r} ${b.new_id} is set up`,failed:'Setup failed',no_reply:'Board needs new firmware',
-  busy:'Board in use',unsupported:'Not set up here'}[b.state]||b.state}
-function sbody(b,site){const id=b.new_id;let h='';
- if(b.state==='ready'||b.state==='other'){
-  if(!site)return'<div class="mut">Name this hub first (above).</div>';
-  h+=`<div>It will become <b>${esc(b.role)} ${esc(id)}</b> on this hub.</div>`;
-  if(b.role==='wearable')h+=`<input data-sname="${esc(b.port)}" placeholder="Who will wear it? (optional)" value="${esc(snames[b.port]||'')}">`;
-  if(b.state==='other')h+=`<div class="mut">${esc(b.msg)}. Setting it up here moves it to this hub.</div>`;
-  h+=`<button class="go" data-sgo="${esc(b.port)}" data-move="${b.state==='other'?1:0}">${b.state==='other'?'Move it here and set up':'Set up'}</button>`;
-  h+=`<div class="mut" style="font-size:12px;margin-top:6px">Keep it plugged in: it restarts once (about 5 s).</div>`}
- else if(b.state==='working')h+='<div class="mut">Keep it plugged in.</div>';
- else if(b.state==='done')h+=`<div>${b.role==='wearable'?'Unplug it and put it on.':'Unplug it and put it in its room.'}</div>`;
- else if(b.state==='already')h+='<div class="mut">Nothing to do. Unplug it whenever you like.</div>';
- else if(b.state==='failed')h+=`<div class="k-bad">${esc(b.msg)}</div><button data-sretry="${esc(b.port)}" style="margin-top:8px">Try again</button>`;
- else if(b.state==='no_reply')h+='<div class="mut">It doesn\'t answer: its firmware is older than guided setup. Flash the current SafeNet image, then plug it in again.</div>';
- else if(b.msg)h+=`<div class="mut">${esc(b.msg)}</div>`;
- if(b.esp&&b.esp.text&&b.state!=='working')h+=`<div class="${b.esp.state==='ok'&&b.esp.mesh?'k-mesh':'mut'}" style="margin-top:6px">ESP32: ${esc(b.esp.text.replace(/^its ESP32 /,''))}</div>`;
- if(b.steps&&b.steps.length)h+='<ol class="steps mut">'+b.steps.map(x=>`<li>${esc(x)}</li>`).join('')+'</ol>';
- return h}
-function setup(st){const boards=st.boards||[];
- const need=st.ok&&(boards.length||!st.site);$('setupwrap').style.display=need?'':'none';if(!need||setupTyping)return;
- let h='';
- if(!st.site)h+=`<div class="card setup"><div class="big">Name this hub</div><div class="mut">Boards set up here get this hub's own ID, so they never talk to another home's.</div>
-  <input id="sitename" placeholder="e.g. Maple House"><button class="go" id="sitego">Create</button></div>`;
- h+=boards.map(b=>`<div class="card setup ${b.state==='done'||b.state==='already'?'done':['failed','no_reply','busy'].includes(b.state)?'bad':''}">
-  <div class="mut mono">${esc(b.port)}${b.board?' · '+esc(b.board):''}${b.fw?' · fw '+esc(b.fw):''}</div>
-  <div class="big">${esc(stitle(b))}</div>${sbody(b,st.site)}</div>`).join('');
- $('setup').innerHTML=h;
- document.querySelectorAll('#setup input').forEach(i=>{i.onfocus=()=>setupTyping=true;
-  if(i.dataset.sname)i.oninput=()=>snames[i.dataset.sname]=i.value;i.onblur=()=>setTimeout(()=>setupTyping=false,300)})}
-async function spost(path,body){try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
- if(!r.ok)alert(await r.text()||('Error '+r.status))}catch(e){alert('Dashboard not reachable')}setupTyping=false;tick()}
-$('setup').onclick=e=>{const b=e.target.closest('button');if(!b)return;
- if(b.id==='sitego'){const n=$('sitename').value.trim();if(n){b.disabled=true;spost('setup/site',{name:n})}return}
- if(b.dataset.sgo){const i=document.querySelector(`[data-sname="${CSS.escape(b.dataset.sgo)}"]`);b.disabled=true;
-  spost('setup/start',{port:b.dataset.sgo,name:i?i.value.trim():'',move:b.dataset.move==='1'});return}
- if(b.dataset.sretry){spost('setup/retry',{port:b.dataset.sretry})}};
-// Test only: the root calls a wearable built with CONFIG_SN_REMOTE_CALL (no alert needed).
-function callRow(w){const c=w.call;if(!c)return'';const st=c.stat||{};
- const done=['ENDED','CANCELLED','NO_CALL'].includes(c.phase);
- return`<div class="row"><span>Call</span><span class="pill ${c.phase==='LIVE'?'ok':done?'':'warn'}">${esc(c.phase)}${c.anchor?' · A'+c.anchor:''}</span></div>`+
-  (done||st.audio===undefined?'':`<div class="row"><span>Audio up / to PC gaps</span><span>${st.audio} / ${st.pi_gaps}</span></div>`)}
-$('wear').onclick=async e=>{const b=e.target.closest('button');if(!b)return;
- const path=b.dataset.call?'call/'+b.dataset.call:b.dataset.end?'end/'+b.dataset.end:null;if(!path)return;
- b.disabled=true;try{const r=await fetch(path,{method:'POST'});if(!r.ok)alert('Root not connected')}catch(e){}tick()};
-let showing=null;
-// Phone relay alerts carry the phone's last known position (it may be missing or old).
-function phoneWhere(x){if(x.lat==null||x.lon==null)return'';const q=(+x.lat).toFixed(6)+','+(+x.lon).toFixed(6);
- return` · <a href="https://maps.google.com/?q=${q}" target="_blank" rel="noopener">phone map ±${+x.accuracy_m||'?'} m</a>`}
-function falls(s){
- const open=s.alerts.filter(x=>!x.acked),cur=open[open.length-1];
- if(cur){const mac=(s.anchors.find(a=>a.id===cur.anchor)||{}).mac;
-  $('falltitle').textContent=cur.kind==='SOS'?'⚠ SOS BUTTON PRESSED':'⚠ FALL DETECTED';
-  $('fallwho').textContent=`${wlabel(cur.w)} · ${cur.kind}`;
-  $('fallloc').textContent=cur.located?label(cur.anchor,mac):cur.anchor==null&&cur.sources.includes('phone')?'Away from the anchors · heard by the relay phone':'Locating…';
-  $('fallage').textContent=`${ago(cur.age)} ago`+(cur.located&&cur.rssi?` · ${cur.rssi} dBm at the anchor`:'');
-  $('fallmore').textContent=open.length>1?`+${open.length-1} more unacknowledged`:'';
-  $('fall').style.display='flex';showing=cur.n;
-  if(Math.floor(cur.age)%3===0)beep(988);
- }else{$('fall').style.display='none';showing=null}
- $('falls').innerHTML=s.alerts.length?s.alerts.slice().reverse().map(x=>{const mac=(s.anchors.find(a=>a.id===x.anchor)||{}).mac;
-  return`<div class="row"><span class="k-fall">${esc(x.kind)} · ${esc(wlabel(x.w))} · ${x.located?esc(label(x.anchor,mac)):x.anchor==null&&x.sources.includes('phone')?'via relay phone':'locating…'}${phoneWhere(x)}</span>
-  <span class="${x.acked?'mut':'k-fall'}">${new Date(x.wall*1000).toLocaleTimeString()} · ${x.cancelled?'cancelled by the wearer':x.acked?'acknowledged':'OPEN'}</span></div>`}).join('')
-  :'<span class="mut">No falls.</span>';
-}
-$('fallack').onclick=async()=>{if(showing===null)return;try{await fetch('ack/'+showing,{method:'POST'})}catch(e){}tick()};
-tick();setInterval(tick,700);
-</script></body></html>
+PHONE_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">
+<title>SafeNet phone setup</title><style>
+body{margin:0;font:18px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f3f5f7;color:#16202a;
+display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24px;box-sizing:border-box}
+@media (prefers-color-scheme:dark){body{background:#0d1215;color:#e5eaee}.box{background:#151b20!important}}
+.box{background:#fff;border-radius:18px;padding:32px 26px;max-width:460px;width:100%;text-align:center;
+box-shadow:0 10px 30px rgba(0,0,0,.12)}h1{font-size:26px;margin:0 0 8px}p{color:#5b6675;margin:0 0 24px}
+a.go{display:block;padding:20px;border-radius:14px;background:#0b6b73;color:#fff;font-weight:700;font-size:22px;
+text-decoration:none}code{display:block;margin-top:24px;font-size:12px;word-break:break-all;color:#5b6675;user-select:all}
+</style></head><body><div class="box"><h1>SafeNet</h1>
+<p>Set up the relay app on this phone. The SafeNet app must be installed.</p>
+<a class="go" href="{URI}">Open in SafeNet app</a>
+<code>{URI}</code></div></body></html>
 """
 
 
@@ -935,6 +822,10 @@ def make_handler(state):
                                 if ok else "Root not connected: command not sent")
                 self.send_response(204 if ok else 503)
                 self.end_headers()
+                return
+            m = re.fullmatch(r"/remind/(\d+)", self.path)
+            if m:
+                self.post_remind(int(m[1]))
                 return
             if self.path == "/room":
                 self.post_room()
@@ -979,7 +870,11 @@ def make_handler(state):
                     raise ValueError("bad length")
                 d = json.loads(self.rfile.read(n))
                 typ, kind = d["type"], str(d.get("kind", ""))
-                w, seq = int(d["wearable"]), int(d["event_seq"])
+                if typ == "test":  # the app's Test alert: only type is needed
+                    kind = kind if kind in PHONE_KINDS else "SOS"
+                    w, seq = int(d.get("wearable", 0)), int(d.get("event_seq", 0))
+                else:
+                    w, seq = int(d["wearable"]), int(d["event_seq"])
                 if typ not in ("alert", "cancel", "test") or not 0 <= w <= 255 \
                         or not 0 <= seq <= 0xFFFF or kind not in PHONE_KINDS:
                     raise ValueError("bad field")
@@ -994,14 +889,85 @@ def make_handler(state):
                 return
             with state.lock:
                 if typ == "test":
-                    state.event("msg", f"Relay phone test for Wearable {w}: OK"
-                                       + (" (with location)" if "lat" in extra else ""))
+                    state.event("msg", f"Phone test received from the relay app (Wearable {w})"
+                                       + (" with location" if "lat" in extra else ""))
                 elif typ == "cancel":
                     state.wearer_event(str(w), str(seq), "CANCEL", "phone")
                 else:
                     state.wearer_event(str(w), str(seq), kind, "phone", extra)
             self.send_response(204)
             self.end_headers()
+
+        def post_remind(self, wid):
+            """/remind/<wid> {"id": 1|2|3}: meds, phone, nurse station."""
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+                if not 0 < n <= 256:
+                    raise ValueError("bad length")
+                rid = int(json.loads(self.rfile.read(n))["id"])
+                if rid not in REMIND_IDS or not 64 <= wid <= 254:
+                    raise ValueError("bad id")
+            except (ValueError, KeyError, TypeError):
+                self.reply(400, "bad request")
+                return
+            with state.lock:
+                ok = state.remind(wid, rid)
+            self.reply(204 if ok else 503, "" if ok else "root not connected")
+
+        def get_phone_qr(self):
+            """/setup/phone-qr?pin=<setup PIN> -> {"uri": "safenet://setup?..."}."""
+            pin = (parse_qs(urlsplit(self.path).query).get("pin") or [""])[0]
+            why = state.pin_ok(pin)
+            if why:
+                self.reply(429 if "try again" in why else 409 if "no setup PIN" in why else 403, why)
+                return
+            company, site = load_site(state.registry_path)
+            if not company:
+                self.reply(409, "this hub has no site yet: create it under Setup first")
+                return
+            with state.lock:
+                ids = {k for k in state.wearables if k.isdigit()} | set(state.names["wearables"])
+                wearers = {w: state.names["wearables"].get(w) or f"Wearable {w}" for w in ids}
+            try:
+                tok = phone_token()
+            except OSError as e:
+                self.reply(500, f"cannot create the phone token: {e}")
+                return
+            uri = phone_setup_uri(public_base(state.http_port), tok, company, site, wearers)
+            # A short-lived key for the plain http page that links to uri, for
+            # phone cameras that only show a safenet:// link as text. On the
+            # LAN address: the tunnel only passes ^/phone/.
+            key = secrets.token_urlsafe(12)
+            now = time.time()
+            with state.lock:
+                state.page_keys = {k: v for k, v in state.page_keys.items() if v[1] > now}
+                state.page_keys[key] = (uri, now + PAGE_KEY_S)
+                state.event("msg", "Phone app setup code shown (PIN accepted)")
+            ips = lan_ips()
+            page = f"http://{ips[0] if ips else '127.0.0.1'}:{state.http_port}/setup/phone?k={key}"
+            self.send_body(json.dumps({"uri": uri, "page": page, "page_valid_s": PAGE_KEY_S}).encode(),
+                           "application/json")
+
+        def get_phone_page(self):
+            """/setup/phone?k=<key from /setup/phone-qr>: a big "Open in SafeNet
+            app" link to the safenet://setup URI, valid PAGE_KEY_S."""
+            key = (parse_qs(urlsplit(self.path).query).get("k") or [""])[0]
+            with state.lock:
+                hit = state.page_keys.get(key)
+            if not key or not hit or hit[1] < time.time():
+                self.reply(404, "This setup link has expired. Show a new code on the dashboard (Setup, Phone app).")
+                return
+            uri = hit[0].replace("&", "&amp;").replace('"', "&quot;")
+            body = PHONE_PAGE.replace("{URI}", uri).encode()
+            self.send_body(body, "text/html; charset=utf-8")
+
+        def send_body(self, body, ctype):
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         def post_setup(self):
             """Guided setup: /setup/start {"port", "name", "move"}, /setup/retry
@@ -1117,21 +1083,30 @@ def make_handler(state):
             self.end_headers()
 
         def do_GET(self):
-            if self.path.startswith("/state"):
-                body = json.dumps(state.snapshot_all()).encode()
-                ctype = "application/json"
-            elif self.path in ("/", "/index.html"):
-                body = PAGE.encode()
-                ctype = "text/html; charset=utf-8"
-            else:
+            path = urlsplit(self.path).path
+            if path == "/state":
+                self.send_body(json.dumps(state.snapshot_all()).encode(), "application/json")
+                return
+            if path == "/setup/phone-qr":
+                self.get_phone_qr()
+                return
+            if path == "/setup/phone":
+                self.get_phone_page()
+                return
+            # The page's static files (tools/dash/), nothing outside that folder.
+            rel = "index.html" if path in ("/", "") else path.lstrip("/")
+            full = os.path.realpath(os.path.join(DASH_DIR, rel))
+            ext = os.path.splitext(full)[1]
+            if not full.startswith(os.path.realpath(DASH_DIR) + os.sep) or ext not in STATIC_TYPES:
                 self.send_error(404)
                 return
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                with open(full, "rb") as f:
+                    body = f.read()
+            except OSError:
+                self.send_error(404)
+                return
+            self.send_body(body, STATIC_TYPES[ext])
 
         def log_message(self, *args):
             pass
@@ -1181,6 +1156,7 @@ def main():
     log = open(log_path, "a")
 
     state = State(port, args.names, args.not_worn_s, args.low_batt_pct)
+    state.http_port = args.http
     if args.no_alerts:
         state.notify = "OFF (--no-alerts)"
     else:
