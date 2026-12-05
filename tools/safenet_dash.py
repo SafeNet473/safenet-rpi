@@ -1094,7 +1094,8 @@ def make_handler(state):
                 self.get_phone_page()
                 return
             # The page's static files (tools/dash/), nothing outside that folder.
-            rel = "index.html" if path in ("/", "") else path.lstrip("/")
+            rel = ("index.html" if path in ("/", "") else
+                   "dev.html" if path in ("/dev", "/dev/") else path.lstrip("/"))
             full = os.path.realpath(os.path.join(DASH_DIR, rel))
             ext = os.path.splitext(full)[1]
             if not full.startswith(os.path.realpath(DASH_DIR) + os.sep) or ext not in STATIC_TYPES:
