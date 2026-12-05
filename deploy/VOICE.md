@@ -9,14 +9,24 @@ When the root reports the call LIVE, the bridge asks Twilio (REST) to call the
 wearer's family, in order (set on the dashboard; tools/sn_contacts.py), then
 the site list as that wearer's setting says: TWILIO_TO, or the part of it
 ~/safenet/voice_numbers.txt picks by last digits. The greeting says the
-wearer's name from the dashboard. The phone hears the alert, then Twilio dials
+wearer's name from the dashboard. The phone hears "This is SafeNet. <name> may
+have fallen near <room>. Connecting you now so you can talk to them." (SOS:
+"<name> pressed their help button."), then Twilio dials
 sip:totem-001@safenet-umich.sip.twilio.com and baresip answers. Either side
-hanging up ends both.
+hanging up ends both. The room is the call's anchor in safenet_names.json
+"anchor_rooms" ({"2": "kitchen"}); without it the line just says "may have fallen".
+
+The call goes LIVE when the cancel window ends: 20 s after a fall, 5 s after
+red. If the root finds no link good enough for voice by then, it reports
+NO_VOICE instead: the bridge dials nobody and writes "no_voice" to its state
+file, and the alerter's announcement calls say "SafeNet could not open a voice
+line to <name>. Please check on them in person."
 
 One call per fall: with SN_VOICE_WAIT_S=40 in /etc/safenet/safenet.env, the
 dashboard's alerter (tools/sn_alert.py) still pushes, then waits for the
 bridge's logs/voice_state.json. Answered or cancelled: no announcement calls.
-Failed, or no voice call in time: the announcement calls go out as before.
+Failed, no voice line (NO_VOICE), or no voice call in time: the announcement
+calls go out as before. SN_VOICE_WAIT_S must stay above the 20 s fall window.
 
 Voice keys: a wearable set up by the totem (tools/provision) has its own key,
 which the bridge reads from ~/.safenet/voice_keys.json at every call (--keys).

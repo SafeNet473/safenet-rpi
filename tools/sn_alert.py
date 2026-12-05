@@ -41,6 +41,10 @@ gets one phone call. If the voice bridge reports its call answered, that call
 (alert text, then the wearer) was it and the announcement calls are skipped. If
 it fails, nobody answers, or no voice call starts within SN_VOICE_WAIT_S, the
 announcement calls go out as before. A wearer who cancels (green) gets none.
+If the root found no link good enough for voice (the bridge reports "no_voice"
+at the end of the grace), the announcement calls go out at once and add
+"SafeNet could not open a voice line to <name>. Please check on them in person."
+SN_VOICE_WAIT_S must cover the grace (20 s for a fall) plus the locate wait.
 
 Missing Twilio settings = dry run: the log says who would have been called.
 
@@ -156,8 +160,9 @@ def push(cfg, title, message, urgent=True):
 
 # ---- Alerter -----------------------------------------------------------------
 
-def alert_text(a):
-    """What the phone call says. a: Alerter view of the alert."""
+def alert_text(a, no_voice=False):
+    """What the phone call says. a: Alerter view of the alert. no_voice: the root
+    could not open a voice line to the wearable."""
     who = a["who"]
     if a["kind"] == "SOS":
         what = f"{who} pressed the S O S button"
@@ -171,6 +176,10 @@ def alert_text(a):
         where = f", near {a['place']}" if a["located"] else f", probably near {a['place']}"
     else:
         where = ", location unknown"
+    if no_voice:
+        return (f"SafeNet alert. {what}{where}. SafeNet could not open a voice line to "
+                f"{who}. Please check on them in person, then press acknowledge on the "
+                f"SafeNet dashboard.")
     return (f"SafeNet alert. {what}{where}. Please check on them now, "
             f"then press acknowledge on the SafeNet dashboard.")
 
@@ -196,7 +205,8 @@ class Alerter:
 
     def _voice(self, n, wid, since):
         """Wait for the voice bridge's call for wearable wid (started after since).
-        Returns answered / failed / cancelled, or None if none started in time."""
+        Returns answered / failed / cancelled / no_voice, or None if none started
+        in time."""
         cfg = self.cfg
         start_by = time.monotonic() + cfg.voice_wait
         give_up = start_by + 180  # once ringing, allow for 3 rounds of numbers
@@ -213,7 +223,7 @@ class Alerter:
                 if v.get("state") != seen:
                     seen = v.get("state")
                     self.log("call", f"Alert #{n}: voice call {seen}")
-                if seen in ("answered", "failed", "cancelled"):
+                if seen in ("answered", "failed", "cancelled", "no_voice"):
                     return seen
             time.sleep(1)
         return None
@@ -239,20 +249,26 @@ class Alerter:
             except Exception as e:
                 self.log("bad", f"Alert #{n}: push failed: {e}")
 
+        no_voice = False
         if cfg.voice_wait > 0 and not a.get("away"):  # no anchor hears it: no voice call
             v = self._voice(n, a["w"], t_alert)
             if v in ("answered", "cancelled", "acked"):
                 self.log("call", f"Alert #{n}: voice call {v}, no announcement calls")
                 return
-            self.log("call", f"Alert #{n}: no voice call ({v or 'none started'}): "
-                             f"announcement calls instead")
+            no_voice = v == "no_voice"
+            if no_voice:
+                self.log("bad", f"Alert #{n}: no voice line to the wearer (weak link): "
+                                f"announcement calls instead")
+            else:
+                self.log("call", f"Alert #{n}: no voice call ({v or 'none started'}): "
+                                 f"announcement calls instead")
 
         for rnd in range(1, max(cfg.max_calls, 1) + 1):
             a = self.get(n)
             if a["acked"]:
                 self.log("call", f"Alert #{n} acknowledged: calls stopped")
                 return
-            text = alert_text(a)  # the location may have arrived since
+            text = alert_text(a, no_voice)  # the location may have arrived since
             if rnd > 1:
                 text = f"Reminder, nobody has acknowledged yet. {text}"
             self._call_round(n, rnd, text)
