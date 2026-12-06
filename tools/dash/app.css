@@ -300,7 +300,7 @@ h2 {
 .status-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .call-state { font-size: 15px; color: var(--muted); margin-top: 12px; }
 .call-state b { color: var(--text); }
-.remind-btns { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.remind-btns { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
 .remind-btns .btn { flex-direction: column; min-height: 76px; gap: 4px; padding: 10px; text-align: center; line-height: 1.2; }
 .remind-btns .btn small { font-weight: 500; color: var(--muted); font-size: 12px; }
 .remind-state { margin-top: 12px; font-size: 15px; display: flex; align-items: center; gap: 10px; min-height: 24px; }
@@ -448,3 +448,5 @@ h2 {
 .msg:empty { display: none; }
 .table-wrap + .hint { margin-top: 10px; }
 #view-system .cols { margin-top: 32px; }
+#dslots .slot { align-items: end; }
+#dslots .slot .field { flex: 1; }
