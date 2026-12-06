@@ -243,7 +243,7 @@ $('setup').onclick=e=>{const b=e.target.closest('button');if(!b)return;
  if(b.dataset.sretry){spost('setup/retry',{port:b.dataset.sretry})}};
 // Test only: the root calls a wearable built with CONFIG_SN_REMOTE_CALL (no alert needed).
 function callRow(w){const c=w.call;if(!c)return'';const st=c.stat||{};
- const done=['ENDED','CANCELLED','NO_CALL'].includes(c.phase);
+ const done=['ENDED','CANCELLED','NO_CALL','NO_VOICE'].includes(c.phase);
  return`<div class="row"><span>Call</span><span class="pill ${c.phase==='LIVE'?'ok':done?'':'warn'}">${esc(c.phase)}${c.anchor?' · A'+c.anchor:''}</span></div>`+
   (done||st.audio===undefined?'':`<div class="row"><span>Audio up / to PC gaps</span><span>${st.audio} / ${st.pi_gaps}</span></div>`)}
 $('wear').onclick=async e=>{const b=e.target.closest('button');if(!b)return;
