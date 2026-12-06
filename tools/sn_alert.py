@@ -8,9 +8,10 @@ each alert gets its own thread that:
   1. waits up to SN_LOCATE_WAIT_S for the root's ALERTAT, so the call can say
      where it happened (it calls anyway when the wait runs out);
   2. sends one ntfy push;
-  3. calls every TWILIO_TO number, and calls again every SN_CALL_REPEAT_S
-     until someone presses "Acknowledge" on the dashboard, at most
-     SN_CALL_MAX rounds.
+  3. calls that wearer's family (sn_contacts.py: their own numbers, plus the
+     site-wide TWILIO_TO as their site_list setting says), and calls again
+     every SN_CALL_REPEAT_S until someone presses "Acknowledge" on the
+     dashboard, at most SN_CALL_MAX rounds.
 
 Twilio can't reach the Pi, so a call can't be acknowledged by pressing a key:
 the dashboard button is the acknowledgement. Every step lands in the
@@ -19,7 +20,9 @@ dashboard's message log ("call" lines), including each call's final status.
 Configuration (environment; /etc/safenet/safenet.env under systemd):
   TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN
   TWILIO_FROM          your Twilio number, E.164 (+1734...)
-  TWILIO_TO            number(s) to call, comma-separated
+  TWILIO_TO            the site's number(s), comma-separated: called for a wearer
+                       with no numbers of their own (or always, per wearer)
+  SN_CONTACTS          each wearer's family numbers (default ~/.safenet/contacts.json)
   NTFY_TOPIC           ntfy topic for pushes (empty = no push)
   NTFY_SERVER          default https://ntfy.sh
   SN_DASH_URL          dashboard link put on the push, e.g. http://safenet-pi.local:8080/
@@ -38,6 +41,10 @@ gets one phone call. If the voice bridge reports its call answered, that call
 (alert text, then the wearer) was it and the announcement calls are skipped. If
 it fails, nobody answers, or no voice call starts within SN_VOICE_WAIT_S, the
 announcement calls go out as before. A wearer who cancels (green) gets none.
+If the root found no link good enough for voice (the bridge reports "no_voice"
+at the end of the grace), the announcement calls go out at once and add
+"SafeNet could not open a voice line to <name>. Please check on them in person."
+SN_VOICE_WAIT_S must cover the grace (20 s for a fall) plus the locate wait.
 
 Missing Twilio settings = dry run: the log says who would have been called.
 
@@ -56,6 +63,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from xml.sax.saxutils import escape
+
+import sn_contacts
 
 FINAL_STATUS = {"completed", "busy", "no-answer", "failed", "canceled"}
 
@@ -91,14 +100,17 @@ class Config:
         self.silent_s = _num(env, "SN_SILENT_PUSH_S", 120)
         self.voice_wait = _num(env, "SN_VOICE_WAIT_S", 0)
         self.voice_state = env.get("SN_VOICE_STATE", "logs/voice_state.json")
+        self.contacts = os.path.expanduser(env.get("SN_CONTACTS", sn_contacts.DEFAULT_PATH))
 
     @property
     def twilio_ok(self):
-        return bool(self.sid and self.token and self.from_ and self.to)
+        """Twilio can place calls. Who is called depends on the wearer (sn_contacts)."""
+        return bool(self.sid and self.token and self.from_)
 
     def summary(self):
-        calls = (f"calls {len(self.to)} number{'s' if len(self.to) != 1 else ''} "
-                 f"({', '.join(mask(n) for n in self.to)})") if self.twilio_ok else "calls OFF (dry run)"
+        calls = ((f"calls each wearer's family; site list {', '.join(mask(n) for n in self.to)}"
+                  if self.to else "calls each wearer's family; no site list")
+                 if self.twilio_ok else "calls OFF (dry run)")
         push = f"push to ntfy/{self.ntfy_topic}" if self.ntfy_topic else "push OFF"
         return f"{calls} · {push}"
 
@@ -148,8 +160,9 @@ def push(cfg, title, message, urgent=True):
 
 # ---- Alerter -----------------------------------------------------------------
 
-def alert_text(a):
-    """What the phone call says. a: Alerter view of the alert."""
+def alert_text(a, no_voice=False):
+    """What the phone call says. a: Alerter view of the alert. no_voice: the root
+    could not open a voice line to the wearable."""
     who = a["who"]
     if a["kind"] == "SOS":
         what = f"{who} pressed the S O S button"
@@ -163,6 +176,10 @@ def alert_text(a):
         where = f", near {a['place']}" if a["located"] else f", probably near {a['place']}"
     else:
         where = ", location unknown"
+    if no_voice:
+        return (f"SafeNet alert. {what}{where}. SafeNet could not open a voice line to "
+                f"{who}. Please check on them in person, then press acknowledge on the "
+                f"SafeNet dashboard.")
     return (f"SafeNet alert. {what}{where}. Please check on them now, "
             f"then press acknowledge on the SafeNet dashboard.")
 
@@ -188,7 +205,8 @@ class Alerter:
 
     def _voice(self, n, wid, since):
         """Wait for the voice bridge's call for wearable wid (started after since).
-        Returns answered / failed / cancelled, or None if none started in time."""
+        Returns answered / failed / cancelled / no_voice, or None if none started
+        in time."""
         cfg = self.cfg
         start_by = time.monotonic() + cfg.voice_wait
         give_up = start_by + 180  # once ringing, allow for 3 rounds of numbers
@@ -205,7 +223,7 @@ class Alerter:
                 if v.get("state") != seen:
                     seen = v.get("state")
                     self.log("call", f"Alert #{n}: voice call {seen}")
-                if seen in ("answered", "failed", "cancelled"):
+                if seen in ("answered", "failed", "cancelled", "no_voice"):
                     return seen
             time.sleep(1)
         return None
@@ -231,20 +249,26 @@ class Alerter:
             except Exception as e:
                 self.log("bad", f"Alert #{n}: push failed: {e}")
 
+        no_voice = False
         if cfg.voice_wait > 0 and not a.get("away"):  # no anchor hears it: no voice call
             v = self._voice(n, a["w"], t_alert)
             if v in ("answered", "cancelled", "acked"):
                 self.log("call", f"Alert #{n}: voice call {v}, no announcement calls")
                 return
-            self.log("call", f"Alert #{n}: no voice call ({v or 'none started'}): "
-                             f"announcement calls instead")
+            no_voice = v == "no_voice"
+            if no_voice:
+                self.log("bad", f"Alert #{n}: no voice line to the wearer (weak link): "
+                                f"announcement calls instead")
+            else:
+                self.log("call", f"Alert #{n}: no voice call ({v or 'none started'}): "
+                                 f"announcement calls instead")
 
         for rnd in range(1, max(cfg.max_calls, 1) + 1):
             a = self.get(n)
             if a["acked"]:
                 self.log("call", f"Alert #{n} acknowledged: calls stopped")
                 return
-            text = alert_text(a)  # the location may have arrived since
+            text = alert_text(a, no_voice)  # the location may have arrived since
             if rnd > 1:
                 text = f"Reminder, nobody has acknowledged yet. {text}"
             self._call_round(n, rnd, text)
@@ -258,10 +282,21 @@ class Alerter:
 
     def _call_round(self, n, rnd, text):
         cfg = self.cfg
-        if not cfg.twilio_ok:
-            self.log("call", f"Alert #{n}: Twilio not configured, would call: {text}")
+        wid = self.get(n).get("w")
+        try:
+            numbers = sn_contacts.numbers_for(wid, cfg.to, cfg.contacts) if wid is not None else cfg.to
+        except Exception as e:  # a broken contacts file must not stop the alert
+            self.log("bad", f"Alert #{n}: can't read the wearer's numbers ({e}): site list instead")
+            numbers = cfg.to
+        if not numbers:
+            self.log("bad", f"Alert #{n}: nobody to call for wearable {wid}: add their family's "
+                            f"numbers on the dashboard")
             return
-        for to in cfg.to:
+        if not cfg.twilio_ok:
+            self.log("call", f"Alert #{n}: Twilio not configured, would call "
+                             f"{', '.join(mask(t) for t in numbers)}: {text}")
+            return
+        for to in numbers:
             if not self._allow_call():
                 self.log("bad", f"Alert #{n}: {cfg.hour_cap} calls in the last hour, not calling {mask(to)}")
                 continue
@@ -343,7 +378,11 @@ def main():
 
     def get(n):
         return {"kind": "TEST", "who": "the test wearable", "place": "the test anchor",
-                "located": True, "acked": acked["v"]}
+                "located": True, "acked": acked["v"], "w": wid}
+
+    # --test [wearable id]: that wearer's numbers (default: the site list only)
+    rest = sys.argv[sys.argv.index("--test") + 1:]
+    wid = rest[0] if rest and rest[0].isdigit() else None
 
     cfg.repeat_s = 0  # one round
     a = Alerter(cfg, log, get)

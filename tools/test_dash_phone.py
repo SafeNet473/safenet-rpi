@@ -120,7 +120,7 @@ check("late anchor report of an open alert lets the call go ahead", sent == b"")
 # --- state JSON serialises and the page has the new bits
 s = json.loads(urllib.request.urlopen(base + "/state").read())
 check("/state ok", len(s["alerts"]) == 6)
-page = urllib.request.urlopen(base + "/").read().decode()
+page = urllib.request.urlopen(base + "/app.js").read().decode()
 check("page has phoneWhere", "phoneWhere" in page and "cancelled by the wearer" in page)
 
 # --- missing token file turns the path off

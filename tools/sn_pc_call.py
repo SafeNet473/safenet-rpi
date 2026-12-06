@@ -24,8 +24,9 @@ speaker away from the wearable's mic.
   python3 tools/sn_pc_call.py --port /dev/ttyUSB2 --lc3 /path/to/liblc3.so
 
 --sip (the Raspberry Pi): a phone takes the call instead of this PC's speaker
-and mic. When the root reports a call LIVE, Twilio calls each TWILIO_TO number
-in turn (REST API: TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM,
+and mic. When the root reports a call LIVE, Twilio calls the wearer's family
+(tools/sn_contacts.py; the site-wide TWILIO_TO as their setting says) in turn
+(REST API: TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM,
 TWILIO_TO, as tools/sn_alert.py), says the alert, then dials --sip-uri: the
 Pi's baresip, registered with Twilio, which answers at once. Audio between this
 script and baresip goes through the ALSA loopback card (snd-aloop) at 8 kHz:
@@ -36,6 +37,14 @@ script and baresip goes through the ALSA loopback card (snd-aloop) at 8 kHz:
 The phone hanging up ends the wearable's call (VOICE_CLOSE); the root ending
 the call hangs up the phone. No answer, busy or failed: the next number, for
 --rounds rounds. Without the TWILIO_* settings it only logs who it would call.
+
+The callee first hears "This is SafeNet. <name> may have fallen near <room>."
+(or "<name> pressed their help button."), then "Connecting you now so you can
+talk to them." The room comes from --names: "anchor_rooms" {"<anchor id>":
+"kitchen"}, the anchor carrying the call; without one the sentence ends after
+"fallen". When the root reports NO_VOICE (no link good enough for voice at the
+end of the grace), nobody is dialled: the state file says "no_voice" and
+tools/sn_alert.py places its announcement calls instead.
 
   python3 tools/sn_pc_call.py --port /dev/ttyUSB0 --lc3 liblc3/liblc3.so \\
       --sip --sip-uri sip:totem-001@safenet-umich.sip.twilio.com
@@ -58,13 +67,17 @@ import urllib.parse
 import urllib.request
 from xml.sax.saxutils import escape
 
+import sn_contacts
+
 from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
 PROTO_VER = 1
 ID_ROOT = 0
 T_VOICE_DATA, T_VOICE_CLOSE, T_VOICE_UP, T_CALL_EVENT = 9, 10, 12, 13
 R_ROOT_CLOSED = 1                    # enum sn_voice_reason
-PH_NAMES = {1: "GRACE", 2: "LIVE", 3: "REPAIRING", 4: "ENDED", 5: "CANCELLED", 6: "NO_CALL"}
+PH_NAMES = {1: "GRACE", 2: "LIVE", 3: "REPAIRING", 4: "ENDED", 5: "CANCELLED", 6: "NO_CALL",
+            7: "NO_VOICE"}                # enum sn_call_phase
+PH_LIVE, PH_CANCELLED, PH_NO_VOICE = 2, 5, 7
 HDR = struct.Struct("<BBBBHB")       # ver src dest type seq len
 VDATA = struct.Struct("<BBBH")       # stream_id n_frames frame_len first_frame
 EVENT = struct.Struct("<BBBBBB")     # stream wearable anchor kind phase reason
@@ -252,13 +265,15 @@ class Twilio:
         self.from_ = env.get("TWILIO_FROM", "").strip()
         self.to = [n.strip() for n in env.get("TWILIO_TO", "").split(",") if n.strip()]
         self.sip_uri, self.voice = sip_uri, voice
+        self.api = env.get("SN_TWILIO_API", "https://api.twilio.com").rstrip("/")  # tests only
 
     @property
     def ok(self):
-        return bool(self.sid and self.token and self.from_ and self.to)
+        """Twilio can place calls. Who is called depends on the wearer (sn_contacts)."""
+        return bool(self.sid and self.token and self.from_)
 
     def _req(self, path, form=None):
-        url = f"https://api.twilio.com/2010-04-01/Accounts/{self.sid}/{path}"
+        url = f"{self.api}/2010-04-01/Accounts/{self.sid}/{path}"
         data = urllib.parse.urlencode(form).encode() if form is not None else None
         req = urllib.request.Request(url, data=data)
         auth = base64.b64encode(f"{self.sid}:{self.token}".encode()).decode()
@@ -334,7 +349,10 @@ class Call:
             self.dialing = None   # stream id the phone thread is working on
             self.state_file = args.state_file
             self.numbers_file = args.numbers_file
-            print("phone: " + (f"Twilio calls {', '.join(mask(n) for n in self.twilio.to)}, "
+            self.contacts = os.path.expanduser(args.contacts)
+            self.names_file = args.names
+            print("phone: " + (f"Twilio calls each wearer's family (site list "
+                               f"{', '.join(mask(n) for n in self.twilio.to) or 'none'}), "
                                f"then {args.sip_uri}" if self.twilio.ok
                                else "TWILIO_* not set: dry run, nobody is called"), flush=True)
         else:
@@ -369,7 +387,7 @@ class Call:
                   f"anchor {anchor}", flush=True)
             dial = False
             with self.lock:
-                if phase == 2:
+                if phase == PH_LIVE:
                     if stream != self.stream_id or self.live_since is None:
                         # A new call. LIVE again after REPAIRING keeps its start time.
                         self.live_since, self.hung_up = time.monotonic(), False
@@ -379,12 +397,17 @@ class Call:
                     self.next_up = None
                     if self.sip and self.dialing != stream:
                         self.dialing, dial = stream, True
-                elif phase in (4, 5, 6):
+                elif phase in (4, 5, 6, PH_NO_VOICE):
                     self.live = False
                     self.live_since = None
                     self.end_phase = phase  # 5 = CANCELLED (green)
+            if phase == PH_NO_VOICE and self.sip:
+                # The alert stands but no voice line opens: don't dial, let the
+                # alerter's announcement calls say so.
+                print(f"phone: no voice line to wearable {wearable}: not dialling", flush=True)
+                self.voice_state(wearable, stream, "no_voice")
             if dial:
-                threading.Thread(target=self.phone, args=(stream, wearable, kind),
+                threading.Thread(target=self.phone, args=(stream, wearable, kind, anchor),
                                  daemon=True).start()
         elif typ == T_VOICE_UP and ln >= VDATA.size:
             stream, n, flen, first = VDATA.unpack_from(payload)
@@ -535,7 +558,7 @@ class Call:
                       f"{s['plc']} concealed), to wearable {s['down']}{mic}", flush=True)
 
 
-    def numbers(self):
+    def site_numbers(self):
         """TWILIO_TO, or the part of it --numbers-file picks: one number (or its
         last digits) per line, in calling order. Read at every call, so it can be
         changed without a restart. Missing, empty or matching nothing: all."""
@@ -546,10 +569,52 @@ class Call:
             want = []
         picked = [n for w in want for n in self.twilio.to if n.endswith(w)]
         if want and picked:
-            print(f"phone: {self.numbers_file}: calling {', '.join(mask(n) for n in picked)}",
+            print(f"phone: {self.numbers_file}: site list {', '.join(mask(n) for n in picked)}",
                   flush=True)
             return picked
         return self.twilio.to
+
+    def numbers(self, wearable):
+        """This wearer's family, then the site list as their setting says
+        (sn_contacts.py, ~/.safenet/contacts.json, read at every call)."""
+        site = self.site_numbers()
+        try:
+            picked = sn_contacts.numbers_for(wearable, site, self.contacts)
+        except Exception as e:  # a broken contacts file must not stop the call
+            print(f"phone: can't read {self.contacts} ({e}): site list instead", flush=True)
+            return site
+        print(f"phone: wearable {wearable} calls {', '.join(mask(n) for n in picked) or 'nobody'}",
+              flush=True)
+        return picked
+
+    def wearer(self, wearable):
+        """'Grandma' from the dashboard's names file, or 'Wearable 91'."""
+        try:
+            with open(self.names_file) as f:
+                name = (json.load(f).get("wearables") or {}).get(str(wearable), "")
+        except (OSError, ValueError):
+            name = ""
+        return str(name).strip()[:40] or f"Wearable {wearable}"
+
+    def room(self, anchor):
+        """The room of the anchor carrying the call, from --names "anchor_rooms"
+        ({"2": "kitchen"}), or "" if unknown."""
+        try:
+            with open(self.names_file) as f:
+                room = (json.load(f).get("anchor_rooms") or {}).get(str(anchor), "")
+        except (OSError, ValueError, AttributeError):
+            room = ""
+        return str(room).strip()[:40]
+
+    def call_text(self, wearable, kind, anchor):
+        """What the callee hears before the wearer is put through."""
+        name = self.wearer(wearable)
+        if kind == 2:  # SOS
+            what = f"{name} pressed their help button."
+        else:
+            room = self.room(anchor) if anchor else ""
+            what = f"{name} may have fallen near {room}." if room else f"{name} may have fallen."
+        return f"This is SafeNet. {what} Connecting you now so you can talk to them."
 
     def voice_state(self, wearable, stream, state):
         """--sip: tell tools/sn_alert.py (SN_VOICE_WAIT_S) how the phone leg went, so
@@ -563,14 +628,12 @@ class Call:
         except OSError as e:
             print(f"phone: can't write {self.state_file}: {e}", flush=True)
 
-    def phone(self, stream, wearable, kind):
+    def phone(self, stream, wearable, kind, anchor=0):
         """--sip: ring each number until one answers; that call carries the audio
         until either side ends it."""
-        what = {1: "a possible fall", 2: "an S O S"}.get(kind, "an alert")
-        text = (f"SafeNet alert. Wearable {wearable} reported {what}. "
-                f"Connecting you to them now. Speak normally.")
+        text = self.call_text(wearable, kind, anchor)
         tw = self.twilio
-        numbers = self.numbers()
+        numbers = self.numbers(wearable)
 
         def ours():
             with self.lock:
@@ -581,10 +644,16 @@ class Call:
 
         def gone():
             """The wearable's call ended before anyone answered."""
-            self.voice_state(wearable, stream, "cancelled" if self.end_phase == 5 else "failed")
+            self.voice_state(wearable, stream,
+                             "cancelled" if self.end_phase == PH_CANCELLED else "failed")
 
+        if not numbers:
+            print(f"phone: nobody to call for wearable {wearable}: add their family's numbers "
+                  f"on the dashboard", flush=True)
+            self.voice_state(wearable, stream, "failed")  # the alerter logs it too
+            return
         for rnd in range(1, max(self.rounds, 1) + 1):
-            for to in numbers or ["(nobody)"]:
+            for to in numbers:
                 if not ours():
                     gone()
                     return
@@ -663,6 +732,12 @@ def main():
     ap.add_argument("--rounds", type=int, default=3, help="--sip: times through TWILIO_TO")
     ap.add_argument("--numbers-file", default="voice_numbers.txt",
                     help="--sip: which TWILIO_TO numbers to ring, in order (see numbers())")
+    ap.add_argument("--contacts", default=sn_contacts.DEFAULT_PATH,
+                    help="--sip: each wearer's family numbers (tools/sn_contacts.py)")
+    ap.add_argument("--names", default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                    "..", "safenet_names.json"),
+                    help="--sip: wearer names, as the dashboard keeps them, and "
+                         "\"anchor_rooms\" {anchor id: room} for the call's opening line")
     ap.add_argument("--state-file", default="logs/voice_state.json",
                     help="--sip: phone-leg state for tools/sn_alert.py (SN_VOICE_WAIT_S)")
     ap.add_argument("--voice", default=os.environ.get("SN_CALL_VOICE", "alice"),

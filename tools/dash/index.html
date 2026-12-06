@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>SafeNet</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<!-- SafeNet caregiver dashboard. Served as-is by tools/safenet_dash.py; no
+     build step and nothing loaded from the internet. vendor/qrcode.js is
+     qrcode-generator 2.0.4 by Kazuhiko Arase (MIT). -->
+<header class="topbar">
+  <div class="brand">
+    <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 2.5 4.5 7v8.2c0 7.1 4.9 12.6 11.5 14.3 6.6-1.7 11.5-7.2 11.5-14.3V7L16 2.5Z"/><path class="logo-mark" d="M10.5 16.2h3.2l1.6-3.6 2.7 7 1.7-3.4h1.8" /></svg>
+    <span class="brand-name">SafeNet</span>
+    <span class="site" id="site"></span>
+  </div>
+  <nav class="tabs" role="tablist" aria-label="Views">
+    <a role="tab" href="#residents" data-tab="residents">Residents</a>
+    <a role="tab" href="#setup" data-tab="setup">Setup</a>
+    <a role="tab" href="#system" data-tab="system">System</a>
+  </nav>
+  <div class="top-actions">
+    <span class="clock" id="clock"></span>
+    <div class="health-wrap">
+      <button class="health" id="health" aria-haspopup="dialog" aria-expanded="false">
+        <span class="dot" id="healthdot"></span><span id="healthtext">Connecting…</span>
+      </button>
+      <div class="popover" id="healthpop" role="dialog" aria-label="System health" hidden></div>
+    </div>
+    <button class="sound" id="snd" aria-pressed="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path class="wave" d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/><path class="mute" d="m16 9.5 5 5m0-5-5 5"/></svg>
+      <span id="sndtext">Sound off</span>
+    </button>
+  </div>
+</header>
+
+<div class="offline-bar" id="offline" hidden>Dashboard server not reachable. Retrying…</div>
+
+<main>
+  <section id="view-residents" class="view" aria-label="Residents">
+    <div class="summary" id="summary"></div>
+    <div class="grid" id="grid"></div>
+  </section>
+
+  <section id="view-setup" class="view" aria-label="Setup" hidden>
+    <div class="cols">
+      <div class="col">
+        <h2>This hub</h2>
+        <div id="sitecard"></div>
+        <h2>New boards</h2>
+        <p class="hint">Plug a new anchor or wearable into one of the hub's USB ports. It appears here, ready to set up.</p>
+        <div class="setup-grid" id="setupboards"></div>
+      </div>
+      <div class="col">
+        <h2>Phone app</h2>
+        <div class="panel" id="phonecard">
+          <p>Scan this code with the SafeNet relay app on the family's or the nurse's Android phone. It fills in the alert address, this site and its residents.</p>
+          <form id="qrform" class="row-form" autocomplete="off">
+            <label class="field"><span>Setup PIN</span>
+              <input id="qrpin" type="password" inputmode="numeric" autocomplete="off" placeholder="4 to 12 digits"></label>
+            <button class="btn primary" type="submit">Show setup code</button>
+          </form>
+          <div class="msg" id="qrmsg" role="status"></div>
+          <div class="qr-out" id="qrout" hidden>
+            <div class="qr-left">
+              <div class="seg" role="tablist" aria-label="Scan with">
+                <button type="button" role="tab" data-qrmode="app" aria-selected="true">SafeNet app scanner</button>
+                <button type="button" role="tab" data-qrmode="camera" aria-selected="false">Phone camera</button>
+              </div>
+              <div class="qr" id="qr"></div>
+              <div class="qr-cap" id="qrcap"></div>
+            </div>
+            <div class="qr-side">
+              <div class="label">Setup link</div>
+              <code class="uri" id="qruri"></code>
+              <div class="btn-row">
+                <button class="btn" type="button" id="qrcopy">Copy link</button>
+                <button class="btn ghost" type="button" id="qrhide">Hide code</button>
+              </div>
+              <p class="hint">The code contains the phone's secret alert address: hide it when you are done.
+                The phone camera code opens a page on this hub (same Wi-Fi) with an "Open in SafeNet app" button; it works for 10 minutes.</p>
+            </div>
+          </div>
+        </div>
+        <h2>Rooms</h2>
+        <p class="hint">Name the room each anchor is in. Alerts and calls use these names.</p>
+        <div class="panel" id="rooms"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-system" class="view" aria-label="System" hidden>
+    <p class="hint">Engineering view with every raw field: <a href="/dev" target="_blank" rel="noopener">open the developer dashboard</a>.</p>
+    <div class="stat-row" id="sysstats"></div>
+    <h2>Anchors and mesh</h2>
+    <div class="table-wrap"><table class="table" id="anchors"></table></div>
+    <p class="hint">Link to parent: good at −70 dBm or better, fair to −80, weak below (a hop stops being usable around −83). Anchors say hello every 3 s: late after 5 s, lost after 10 s.</p>
+    <h2>Wearable radio</h2>
+    <div class="table-wrap"><table class="table" id="radio"></table></div>
+    <h2>Voice calls</h2>
+    <div class="table-wrap"><table class="table" id="calls"></table></div>
+    <div class="cols">
+      <div class="col">
+        <h2>Alert history</h2>
+        <div class="panel list" id="alerthist"></div>
+      </div>
+      <div class="col">
+        <h2>Event log</h2>
+        <div class="panel list log" id="log"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- Resident detail -->
+<div class="scrim" id="scrim" hidden></div>
+<aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-labelledby="dname" hidden>
+  <header class="drawer-head">
+    <div>
+      <div class="drawer-sub" id="dsub"></div>
+      <h2 id="dname"></h2>
+    </div>
+    <button class="icon-btn" id="dclose" aria-label="Close">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+    </button>
+  </header>
+  <div class="drawer-body" id="dbody"></div>
+</aside>
+
+<!-- Fall / SOS takeover -->
+<div class="takeover" id="takeover" role="alertdialog" aria-modal="true" aria-live="assertive" aria-labelledby="tokind" hidden>
+  <div class="to-box">
+    <div class="to-band"><span class="to-pulse" aria-hidden="true"></span><span id="tokind">Fall detected</span></div>
+    <div class="to-body">
+      <div class="to-who" id="towho"></div>
+      <div class="to-where" id="towhere"></div>
+      <div class="to-when" id="towhen"></div>
+      <div class="to-note" id="tonote" hidden></div>
+      <button class="to-ack" id="toack">Acknowledge — I'm going</button>
+      <div class="to-more" id="tomore"></div>
+    </div>
+  </div>
+</div>
+
+<script src="vendor/qrcode.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
