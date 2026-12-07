@@ -41,6 +41,8 @@ max-width:520px;width:100%;text-align:center;box-shadow:0 10px 40px rgba(0,0,0,.
 .k-fall{color:var(--bad);font-weight:800}
 .k-call{color:var(--acc);font-weight:600}
 .k-worn{color:var(--warn)}.k-batt{color:var(--acc)}
+.bat{display:inline-flex;vertical-align:middle;margin-right:4px}.bat svg{width:26px;height:26px;margin:-5px 0}
+.bat.c-ok{color:var(--ok)}.bat.c-warn{color:var(--warn)}.bat.c-bad{color:var(--bad)}.bat.c-mut{color:var(--mut)}
 .calls{display:flex;gap:8px;margin-top:8px}.calls button{flex:1;padding:8px}
 .setup{border-left:5px solid var(--acc)}.setup.done{border-left-color:var(--ok)}.setup.bad{border-left-color:var(--bad)}
 .setup .big{font-size:20px;font-weight:700;margin:2px 0 6px}.setup .steps{font-size:13px;margin:6px 0 0;padding-left:18px}
@@ -57,7 +59,7 @@ button{font:inherit;border:1px solid var(--line);background:var(--card);color:va
 <div id="fall" role="alertdialog" aria-live="assertive"><div class="box">
 <div id="falltitle" class="big">⚠ FALL DETECTED</div><div id="fallwho" class="mut"></div><div id="fallloc" class="loc"></div>
 <div id="fallage" class="mut"></div><div id="fallmore" class="mut"></div>
-<button id="fallack">Acknowledge — I'm going</button></div></div>
+<button id="fallack">Acknowledge</button></div></div>
 <div id="setupwrap" style="display:none"><h2>Set up new boards</h2><div id="setup" class="grid"></div></div>
 <h2>Falls</h2><div id="falls" class="card"></div>
 <h2>Wearables</h2><div id="wear" class="grid"></div>
@@ -66,7 +68,7 @@ button{font:inherit;border:1px solid var(--line);background:var(--card);color:va
 <h2>Messages at the root</h2><div class="card log" id="log"></div>
 <p class="mut" style="font-size:12px">Link RSSI: green ≥ −70 dBm, yellow ≥ −80, red below (a hop stops being usable
 around −83). HELLO every 3 s: yellow after 5 s, LOST after 10 s. Type a room name under each anchor; it is saved on the dashboard for every phone and used in the alert call.</p>
-</main><script>
+</main><script src="/vendor/battery-icons.js"></script><script>
 const $=id=>document.getElementById(id);
 let sound=false, lastBad=new Set(), actx=null;
 try{sound=localStorage.getItem('snd')==='1'}catch(e){}
@@ -104,15 +106,19 @@ function wornRow(w,limit){if(w.worn===undefined||w.worn===null)return'';
  if(!w.worn_fresh)return`<div class="row"><span>Worn</span><span class="mut">— (last: ${w.worn?'worn':'not worn'})</span></div>`;
  if(w.worn)return`<div class="row"><span>Worn</span><span class="pill ok">worn</span></div>`;
  return`<div class="row"><span>Worn</span><span class="pill ${w.worn_for>=limit?'bad':'warn'}">not worn · ${mmss(w.worn_for)}</span></div>`}
-// Battery: level, voltage and charger state. Yellow at or below low_batt_pct, red at
-// half of it (on battery only); "—" while no anchor hears it.
+// Battery: an icon (vendor/battery-icons.js, 0-4 bars) and the charger state. An
+// icon, not a percentage: the ADC and the cell curve are too rough for one (the %
+// and voltage are in the tooltip). Yellow at or below low_batt_pct, red at half of
+// it (on battery only); grey, the last level, while no anchor hears it.
+function bars(b,cls){const n=battLevel(b.pct);
+ return`<span class="bat c-${cls}" title="${b.pct} % · ${(b.mv/1000).toFixed(2)} V" aria-label="battery ${n} of 4 bars">${
+  battIcon(b.chg==='charging'?'charging':b.chg==='full'?4:n)}</span>`}
 function battRow(w,low){const b=w.batt;if(!b)return'';
- if(!w.batt_fresh)return`<div class="row"><span>Battery</span><span class="mut">— (last: ${b.pct} %)</span></div>`;
- const v=(b.mv/1000).toFixed(2)+' V';
- if(b.chg==='fault')return`<div class="row"><span>Battery</span><span class="pill bad">charger fault · ${v}</span></div>`;
+ if(!w.batt_fresh)return`<div class="row"><span>Battery</span><span class="mut">${bars(b,'mut')} not heard</span></div>`;
+ if(b.chg==='fault')return`<div class="row"><span>Battery</span><span class="pill bad">charger fault</span></div>`;
  const cls=b.chg!=='discharging'?'ok':b.pct<=low/2?'bad':b.pct<=low?'warn':'ok';
- const tag=b.chg==='charging'?' · charging':b.chg==='full'?' · full':'';
- return`<div class="row"><span>Battery</span><span><span class="mut">${v}</span> <span class="pill ${cls}">${b.pct} %${tag}</span></span></div>`}
+ const tag=b.chg==='charging'?'charging':b.chg==='full'?'full':'';
+ return`<div class="row"><span>Battery</span><span>${bars(b,cls)}${tag?` <span class="pill ok">${tag}</span>`:''}</span></div>`}
 function ago(s){return s===null||s===undefined?'—':s<60?s.toFixed(0)+' s':(s/60).toFixed(1)+' min'}
 let editing=false;
 async function tick(){
