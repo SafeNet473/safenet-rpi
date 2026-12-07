@@ -169,10 +169,15 @@ function whereOf(s, r) {
 function battFact(s, w) {
   const b = w && w.batt;
   if (!b) return {v: '—', cls: 'mutedv'};
+  // 0-5 bars, not a percentage: the ADC and the cell curve are too rough for one.
+  // The % and voltage are in the tooltip (and the System tab).
   const pct = Math.max(0, Math.min(100, b.pct));
+  const n = pct <= 0 ? 0 : Math.min(5, Math.ceil(pct / 20));
   const chg = b.chg === 'charging' || b.chg === 'full';
-  const bar = `<span class="batt${chg ? ' chg' : ''}"${chg ? ` title="${b.chg === 'full' ? 'Charged' : 'Charging'}"` : ''}><i><b style="width:${Math.max(2, pct * .17)}px"></b></i>${pct}%${chg ? '<em>+</em>' : ''}</span>`;
-  if (!w.batt_fresh) return {v: `${pct}% (old)`, cls: 'mutedv'};
+  const tip = `${chg ? (b.chg === 'full' ? 'Charged · ' : 'Charging · ') : ''}${pct}% · ${(b.mv / 1000).toFixed(2)} V`;
+  const bar = `<span class="batt${chg ? ' chg' : ''}" title="${tip}" aria-label="battery ${n} of 5 bars"><i>${
+    [1, 2, 3, 4, 5].map(k => `<b${k <= n ? ' class="on"' : ''}></b>`).join('')}</i>${chg ? '<em>+</em>' : ''}</span>`;
+  if (!w.batt_fresh) return {v: `${bar} (old)`, cls: 'mutedv'};
   if (b.chg === 'fault') return {v: 'Charger fault', cls: 'alert'};
   if (chg) return {v: bar, cls: ''};
   return {v: bar, cls: b.chg === 'discharging' && pct <= s.low_batt_pct ? 'warn' : ''};

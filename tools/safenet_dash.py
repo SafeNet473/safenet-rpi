@@ -34,10 +34,12 @@ gets a line. Information only: no push, no call. A wearable in a call doesn't
 beacon, so its worn state is the one from before the call.
 
 Battery: wearables with a battery monitor (the PCB) report batt=<%> vbat=<mV>
-chg=<state> on every SIGHT. A card shows the level (yellow at or below
---low-batt-pct, $SN_LOW_BATT_PCT, default 20; red at half that), the voltage
-and the charger state, and the log gets a line when it goes low on battery,
-when charging starts or finishes, and on a charger fault. The level comes
+chg=<state> on every SIGHT. The page shows the level as 0-5 bars, not a
+percentage: the ADC and the cell curve are too rough for one (low at or below
+--low-batt-pct, $SN_LOW_BATT_PCT, default 20; the % and voltage are in the
+bars' tooltip and the System tab). The log gets a line when it goes low on
+battery ("under 20 %"), when charging starts or finishes, and on a charger
+fault. The level comes
 from the voltage, so it reads high while charging.
 
 Relay phone: the Android relay app (SafeNet473/android-app) POSTs falls, SOS
@@ -218,6 +220,11 @@ def save_names(path, names):
     with open(tmp, "w") as f:
         json.dump(names, f, indent=1, sort_keys=True)
     os.replace(tmp, path)  # a power cut never leaves half a file
+
+
+def bars(pct):
+    """0-5 battery bars, as the page draws them (1-20 % = 1 bar, ...)."""
+    return 0 if pct <= 0 else min(5, -(-pct // 20))
 
 
 class State:
@@ -721,21 +728,22 @@ class State:
             self.event("worn", f"Wearable {wid} worn again")
 
     def battery(self, wid, w, pct, mv, chg, now):
-        """Track the battery from SIGHT lines; log changes, not every report."""
+        """Track the battery from SIGHT lines; log changes, not every report. The
+        log, like the page, gives bars or the threshold, not the rough percentage."""
         prev = w.get("batt")
         w["batt"] = {"pct": pct, "mv": mv, "chg": chg, "wall": now}
         if prev is None or prev["chg"] != chg:
             if chg == "charging":
-                self.event("batt", f"Wearable {wid} charging ({pct} %, {mv / 1000:.2f} V)")
+                self.event("batt", f"Wearable {wid} charging")
             elif chg == "full":
-                self.event("batt", f"Wearable {wid} fully charged ({mv / 1000:.2f} V)")
+                self.event("batt", f"Wearable {wid} fully charged")
             elif chg == "fault":
                 self.event("bad", f"Wearable {wid} charger fault ({mv / 1000:.2f} V): check the battery and its temperature")
             elif prev is not None and chg == "discharging":
-                self.event("batt", f"Wearable {wid} unplugged ({pct} %)")
+                self.event("batt", f"Wearable {wid} unplugged ({bars(pct)} of 5 bars)")
         if chg == "discharging" and pct <= self.low_batt_pct and not w.get("low_logged"):
             w["low_logged"] = True
-            self.event("bad", f"Wearable {wid} battery low: {pct} % ({mv / 1000:.2f} V)")
+            self.event("bad", f"Wearable {wid} battery low: under {self.low_batt_pct} %")
         elif w.get("low_logged") and (chg != "discharging" or pct > self.low_batt_pct + 5):
             w["low_logged"] = False
 
