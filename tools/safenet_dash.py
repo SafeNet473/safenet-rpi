@@ -34,10 +34,10 @@ gets a line. Information only: no push, no call. A wearable in a call doesn't
 beacon, so its worn state is the one from before the call.
 
 Battery: wearables with a battery monitor (the PCB) report batt=<%> vbat=<mV>
-chg=<state> on every SIGHT. The page shows the level as 0-5 bars, not a
-percentage: the ADC and the cell curve are too rough for one (low at or below
---low-batt-pct, $SN_LOW_BATT_PCT, default 20; the % and voltage are in the
-bars' tooltip and the System tab). The log gets a line when it goes low on
+chg=<state> on every SIGHT. The page shows a battery icon with 0-4 bars
+(dash/vendor/battery-icons.js), not a percentage: the ADC and the cell curve
+are too rough for one (low at or below --low-batt-pct, $SN_LOW_BATT_PCT,
+default 20; the % and voltage are in the icon's tooltip and the System tab). The log gets a line when it goes low on
 battery ("under 20 %"), when charging starts or finishes, and on a charger
 fault. The level comes
 from the voltage, so it reads high while charging.
@@ -223,8 +223,9 @@ def save_names(path, names):
 
 
 def bars(pct):
-    """0-5 battery bars, as the page draws them (1-20 % = 1 bar, ...)."""
-    return 0 if pct <= 0 else min(5, -(-pct // 20))
+    """0-4 battery bars, as the page's icon draws them (battLevel in
+    dash/vendor/battery-icons.js): 0-5 % none, then a bar per 25 %."""
+    return 0 if pct <= 5 else min(4, -(-pct // 25))
 
 
 class State:
@@ -740,7 +741,7 @@ class State:
             elif chg == "fault":
                 self.event("bad", f"Wearable {wid} charger fault ({mv / 1000:.2f} V): check the battery and its temperature")
             elif prev is not None and chg == "discharging":
-                self.event("batt", f"Wearable {wid} unplugged ({bars(pct)} of 5 bars)")
+                self.event("batt", f"Wearable {wid} unplugged ({bars(pct)} of 4 bars)")
         if chg == "discharging" and pct <= self.low_batt_pct and not w.get("low_logged"):
             w["low_logged"] = True
             self.event("bad", f"Wearable {wid} battery low: under {self.low_batt_pct} %")

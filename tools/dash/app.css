@@ -229,12 +229,8 @@ h2 {
 .facts dd.alert { color: var(--alert); }
 .facts dd.mutedv { color: var(--muted); font-weight: 500; }
 .batt { display: inline-flex; align-items: center; gap: 6px; }
-.batt i { position: relative; display: inline-flex; gap: 1.5px; padding: 1.5px; border: 1.6px solid currentColor; border-radius: 3px; }
-.batt i::after { content: ""; position: absolute; right: -4px; top: 30%; width: 2px; height: 40%; background: currentColor; border-radius: 0 1px 1px 0; }
-.batt i b { width: 4px; height: 8px; border-radius: 1px; background: currentColor; opacity: .18; }
-.batt i b.on { opacity: 1; }
+.batt svg { width: 28px; height: 28px; margin: -6px 0; flex: none; fill: currentColor; stroke: none; }  /* filled icons, not the line style above */
 .batt.chg { color: var(--ok); }
-.batt em { font-style: normal; font-weight: 800; margin-left: -3px; }
 .card-note { font-size: 14px; color: var(--muted); margin-top: -6px; }
 .card-note.okv { color: var(--ok); }
 .card-note.warnv { color: var(--warn); }
