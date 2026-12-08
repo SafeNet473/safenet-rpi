@@ -134,8 +134,12 @@ function residents(s) {
       alerts: s.alerts.filter(x => String(x.w) === id).reverse()};
     Object.assign(r, residentStatus(s, r));
     return r;
-  }).sort((a, b) => a.rank - b.rank || a.name.localeCompare(b.name) || a.id - b.id);
+  }).sort((a, b) => GROUP[a.cls] - GROUP[b.cls] || a.id - b.id);
 }
+// Card order: alerts and calls first, then needs attention (yellow), then OK
+// (green), offline last; within a group by wearable number, so a card keeps
+// its place while its status holds.
+const GROUP = {alert: 0, info: 1, warn: 2, ok: 3, off: 4};
 
 function inCall(w) { return !!(w && w.call && !w.call.final && LIVE_CALL.includes(w.call.phase)); }
 function noVoice(s, w) { return !!(w && w.call && w.call.phase === 'NO_VOICE' && s.now - w.call.wall < NO_VOICE_SHOW_S); }
