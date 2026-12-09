@@ -99,6 +99,9 @@ class FakeSetup:
         threading.Thread(target=finish, daemon=True).start()
         return ""
 
+    def forget(self, role, wid):
+        pass
+
     def rename_site(self, name):
         with open(os.environ["SN_REGISTRY"]) as f:
             d = json.load(f)

@@ -118,6 +118,17 @@ def set_wearable(wid, numbers, site_list: str, path: str = DEFAULT_PATH) -> None
         _save(d, path)
 
 
+def remove_wearable(wid, path: str = DEFAULT_PATH):
+    """Forgets wearable wid's numbers. Returns what it had ({"numbers",
+    "site_list"}) or None."""
+    with _lock:
+        d = load(path)
+        old = d["wearables"].pop(str(wid), None)
+        if old is not None:
+            _save(d, path)
+    return old
+
+
 def _hash(pin: str, salt: bytes) -> bytes:
     return hashlib.pbkdf2_hmac("sha256", pin.encode(), salt, 200_000)
 

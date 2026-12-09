@@ -448,3 +448,4 @@ h2 {
 #dslots .slot { align-items: end; }
 #dslots .slot .field { flex: 1; }
 .sitebox #siterename { margin-left: auto; }
+.site:empty { display: none; }

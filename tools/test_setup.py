@@ -378,6 +378,70 @@ try:
 except urllib.error.HTTPError as e:
     check("wearers: wrong token -> 404", e.code == 404)
 
+# --- the hub forgets a wearable: factory reset, new number, Remove (2026-12-09)
+import sn_contacts, sn_schedule  # noqa: E402
+state.contacts, state.schedule = str(T / "contacts.json"), str(T / "sched.json")
+sn_contacts.set_pin("1234", state.contacts)
+
+
+def forgot(role, old, new):
+    if role == "wearable":
+        state.forget_wearable(old, f"set up again as {new}" if new else "factory reset", move_to=new)
+
+
+st.on_forget = forgot
+sn_contacts.set_wearable(91, ["+17345550101"], "if_empty", state.contacts)
+sn_schedule.set_wearable(91, [{"at": "08:00", "id": 1}], state.schedule)
+state.wearables["91"] = {"moves": 0}
+check("reset of wearable 91 (wd) -> 204", post("/setup/reset", {"port": wd})[0] == 204)
+b = wait(wd, ("ready", "failed"), 30)
+check(f"reset: says the hub forgot 91 ({b['steps'][-1]})", "forgot wearable 91" in b["steps"][-1])
+check("reset: name, numbers, reminders, key and live entry gone",
+      "91" not in state.names["wearables"] and "91" not in sn_contacts.load(state.contacts)["wearables"]
+      and "91" not in sn_schedule.load(state.schedule) and "91" not in json.loads(keys_path.read_text())
+      and "91" not in state.wearables)
+j = json.loads(urllib.request.urlopen(f"{base}/phone/{tok}/wearers", timeout=5).read())
+check("reset: the phone's list drops 91", 91 not in [x["id"] for x in j["wearers"]])
+check("reset: /state lists 91 as removed", "91" in json.loads(urllib.request.urlopen(base + "/state").read())["removed"])
+
+check("wd set up as 100 -> 204", post("/setup/start", {"port": wd, "id": 100})[0] == 204)
+check("wd is 100", wait(wd, ("done", "failed"), 30)["state"] == "done")
+state.set_wearer(100, "Ann")
+sn_contacts.set_wearable(100, ["+17345550111"], "also", state.contacts)
+dev, _ = sp.open_any(wd, "nrf")
+dev.command("SN ERASE")  # erased somewhere else (a laptop), plugged in again
+dev.close()
+time.sleep(0.5)
+os.utime(wd)
+b = wait(wd, ("ready",))
+check("erased elsewhere: offered its old 100", b["new_id"] == 100)
+check("set up as 101 instead -> 204", post("/setup/start", {"port": wd, "id": 101})[0] == 204)
+b = wait(wd, ("done", "failed"), 30)
+c = sn_contacts.load(state.contacts)["wearables"]
+check("new number: name and numbers moved 100 -> 101", b["state"] == "done"
+      and state.names["wearables"].get("101") == "Ann" and "100" not in state.names["wearables"]
+      and c.get("101", {}).get("site_list") == "also" and "100" not in c)
+check("new number: 100's key gone, 101 has one", "100" not in json.loads(keys_path.read_text())
+      and len(json.loads(keys_path.read_text()).get("101", "")) == 32)
+
+code, why = post("/wearer/remove", {"id": 101, "pin": "0000"})
+check("remove with a wrong PIN -> 403", code == 403)
+state.alerts.append({"n": 99, "w": "101", "seq": 1, "kind": "FALL", "acked": None, "anchor": None,
+                     "sources": ["phone"], "wall": time.time()})
+check("remove with an open alert -> 409", post("/wearer/remove", {"id": 101, "pin": "1234"})[0] == 409)
+state.alerts[-1]["acked"] = time.time()
+check("remove -> 204", post("/wearer/remove", {"id": 101, "pin": "1234"})[0] == 204)
+reg = sp.Registry.load(reg_path)
+check("removed: gone from names, numbers, registry and keys", "101" not in state.names["wearables"]
+      and "101" not in sn_contacts.load(state.contacts)["wearables"]
+      and not any(x["id"] == 101 and x["role"] == "wearable" for x in reg.devices)
+      and "101" not in json.loads(keys_path.read_text()))
+check("removed: past alert kept", any(x["n"] == 99 for x in state.alerts))
+
+check("hub name can be cleared", post("/setup/site", {"name": "", "rename": True})[0] == 204
+      and snap()["site"]["name"] == "")
+check("creating a site still needs a name", post("/setup/site", {"name": ""})[0] == 400)
+
 for p in procs:
     p.kill()
 srv.shutdown()

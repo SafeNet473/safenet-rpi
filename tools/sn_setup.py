@@ -62,7 +62,7 @@ class Setup:
     use), unsupported (not an anchor or wearable)."""
 
     def __init__(self, registry=None, keys=None, ports=None, on_done=None, poll_s=1.0,
-                 settle_s=3.0, taken=None, esp_wait_s=40.0):
+                 settle_s=3.0, taken=None, esp_wait_s=40.0, on_forget=None):
         self.ok = sp is not None
         self.why_off = IMPORT_ERROR
         self.lock = threading.Lock()
@@ -73,6 +73,9 @@ class Setup:
         self.keys = sp.Keys(keys or sp.DEFAULT_KEYS)
         self.ports = ports or nrf_ports
         self.on_done = on_done  # (role, id, name) after a board is set up
+        # (role, old_id, new_id): a board of this hub gave up old_id, by a
+        # factory reset (new_id None) or by being set up under a new number.
+        self.on_forget = on_forget
         self.poll_s, self.settle_s = poll_s, settle_s
         self.esp_wait_s = esp_wait_s  # an anchor's ESP32 takes the company in ~15 s
         # role -> IDs in use outside the registry (the dashboard: anchors and
@@ -104,6 +107,27 @@ class Setup:
                           "init", "--name", name[:60]])
         self.recheck_all()
         return rc == 0
+
+    def forget(self, role, dev_id):
+        """This hub forgets role dev_id: its registry entries and its voice key
+        (a wearable removed from the system). The board itself is untouched."""
+        with self.lock:
+            reg = self.registry()
+            n = len(reg.devices)
+            reg.devices = [d for d in reg.devices
+                           if not (d["kind"] == "nrf" and d["role"] == role and d["id"] == dev_id)]
+            if len(reg.devices) != n:
+                reg.save()
+            if role == "wearable":
+                self.keys.drop(dev_id)
+
+    def _forgotten(self, role, old, new=None):
+        if old is None or not self.on_forget:
+            return
+        try:
+            self.on_forget(role, old, new)
+        except Exception as e:  # the dashboard's files must never fail a board
+            print(f"setup: forget {role} {old}: {e}", file=sys.stderr, flush=True)
 
     def rename_site(self, name):
         """The site's name, as the page and the phone app show it. False before
@@ -332,11 +356,20 @@ class Setup:
                 raise RuntimeError(f"it still reports company {new.get('company')} id {new.get('id')}")
             with self.lock:
                 reg = self.registry()
+                known = reg.find(info.get("uid", "?"), "nrf")
+                # The number it had here: from the registry, else what it said
+                # it was, if that was this site's.
+                old = known["id"] if known else (
+                    _int(info.get("id")) if info.get("prov") == "1"
+                    and sp.company_of(info) == reg.company else None)
                 n = len(reg.devices)
                 reg.devices = [d for d in reg.devices
                                if not (d["kind"] == "nrf" and d["uid"] == info.get("uid"))]
                 if len(reg.devices) != n:
                     reg.save()
+                if old is not None and any(d["kind"] == "nrf" and d["role"] == role and d["id"] == old
+                                           for d in reg.devices):
+                    old = None  # another board has that number now: keep its name and numbers
         except Exception as e:
             step(f"error: {e}")
             with self.lock:
@@ -344,7 +377,11 @@ class Setup:
                 last = b["steps"][-1] if b and b["steps"] else "reset failed"
             self._set(port, state="failed", msg=last, resetting=False)
             return
-        step(f"Done: it is back to factory settings ({role} {new.get('id')}, not set up)")
+        self._forgotten(role, old)
+        if role == "wearable" and old is not None:
+            self.keys.drop(old)
+        step(f"Done: it is back to factory settings ({role} {new.get('id')}, not set up)"
+             + (f". The hub forgot {role} {old}" if old is not None else ""))
         out = self._classify(new)
         if out.get("role") == "anchor" and out["state"] not in ("failed", "unsupported"):
             out["esp"] = self._esp(port, sp.esp_status, 3.0)
@@ -356,8 +393,11 @@ class Setup:
                 b = self.boards.get(port)
                 if b is not None:
                     b["steps"].append(text.strip())
+        old = None
         try:
             reg = self.registry()
+            known = reg.find(info.get("uid", "?"), "nrf")
+            old = known["id"] if known else None
             role, dev_id, key_hex, cmd = sp.plan_nrf(info, reg, self.keys, taken=self._taken(info),
                                                      want_id=want_id)
             if want_id is not None:
@@ -381,6 +421,11 @@ class Setup:
                 good = esp["state"] == "ok"
                 step(("Checked: " if good else "Note: ") + esp["text"])
                 self._set(port, esp=esp)
+            if old is not None and old != dev_id:
+                # Set up again under a new number: its name and numbers move with it.
+                self._forgotten(role, old, dev_id)
+                if role == "wearable":
+                    self.keys.drop(old)
             if self.on_done:
                 try:
                     self.on_done(role, dev_id, name)

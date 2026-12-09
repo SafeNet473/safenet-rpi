@@ -127,7 +127,8 @@ function residents(s) {
   for (const w of s.wearables) byId[String(w.id)] = w;
   const ids = new Set([...Object.keys(byId), ...Object.keys(s.wnames || {}),
     ...Object.keys((s.contacts || {}).wearables || {}), ...s.alerts.map(x => String(x.w))]);
-  return [...ids].filter(id => /^\d+$/.test(id)).map(id => {
+  const gone = new Set((s.removed || []).map(String)); // removed from the system, not heard since
+  return [...ids].filter(id => /^\d+$/.test(id) && (byId[id] || !gone.has(id))).map(id => {
     const w = byId[id] || null;
     const open = s.alerts.filter(x => String(x.w) === id && !x.acked);
     const r = {id, w, name: wname(s, id), open: open[open.length - 1] || null,
@@ -377,7 +378,13 @@ function buildDrawer() {
           <button class="btn primary" type="submit">Save numbers</button></div>
         <div class="muted" style="font-size:14px">Saving replaces all of this resident's numbers. Numbers are never shown in full.</div>
       </form>
-      <div class="msg" id="dcmsg"></div></section>`;
+      <div class="msg" id="dcmsg"></div></section>
+    <section class="sect"><h3>Remove from the system</h3>
+      <div class="muted" style="font-size:14px">For a wearable that was erased or set up again somewhere else. The hub forgets its name, family numbers, reminders and call key, and the phone app stops watching it. If it is heard again it comes back as an unnamed wearable.</div>
+      <form class="row-form" id="dremove" autocomplete="off">
+        <label class="field"><span>Setup PIN</span><input id="drpin" type="password" inputmode="numeric" autocomplete="off"></label>
+        <button class="btn danger" type="submit">Remove Wearable ${esc(id)}</button></form>
+      <div class="msg" id="drmsg"></div></section>`;
   const c = ((s.contacts || {}).wearables || {})[id];
   if (c) $('dsite').value = c.site_list;
   const slotRow = (sl = {at: '08:00', id: 1}) => `<div class="row-form slot">
@@ -412,6 +419,16 @@ function buildDrawer() {
       m.textContent = r.ok ? 'Saved.' : (await r.text()) || 'Could not save.';
     } catch (err) { m.className = 'msg err'; m.textContent = 'Dashboard not reachable.'; }
     tick();
+  };
+  $('dremove').onsubmit = async e => {
+    e.preventDefault();
+    const m = $('drmsg');
+    if (!confirm(`Remove ${wname(s, id)} (Wearable ${id}) from the system? Its name, family numbers and reminders are deleted.`)) return;
+    try {
+      const r = await post('wearer/remove', {id: +id, pin: $('drpin').value});
+      if (r.ok) { closeDrawer(); tick(); return; }
+      m.className = 'msg err'; m.textContent = (await r.text()) || 'Error ' + r.status;
+    } catch (err) { m.className = 'msg err'; m.textContent = 'Dashboard not reachable.'; }
   };
   $('dcontacts').onsubmit = async e => {
     e.preventDefault();
@@ -528,7 +545,7 @@ function renderSetup(s) {
   let sc;
   if (site && site.name !== undefined && (site.company || site.name)) {
     sc = `<div class="panel sitebox"><div class="avatar" aria-hidden="true">${esc(initials(site.name || 'Hub'))}</div>
-      <div><div class="big">${esc(site.name || 'Unnamed site')}</div>
+      <div><div class="big">${esc(site.name || 'This hub')}</div>
       <div class="sub muted">Company ID ${esc(site.company)}${site.boards !== undefined ? ` · ${site.boards} board${site.boards === 1 ? '' : 's'} set up` : ''}</div></div>
       ${st.ok ? '<button class="btn ghost" id="siterename">Rename</button>' : ''}</div>`;
   } else if (st.ok) {
@@ -566,8 +583,8 @@ $('view-setup').addEventListener('click', e => {
   if (b.id === 'sitego') { const n = $('sitename').value.trim(); if (n) { b.disabled = true; spost('setup/site', {name: n}); } return; }
   if (b.id === 'siterename') {
     const cur = ((S && (S.setup || {}).site) || (S && S.site) || {}).name || '';
-    const n = prompt('Name this hub (shown at the top of the page and in the phone app):', cur);
-    if (n && n.trim() && n.trim() !== cur) spost('setup/site', {name: n.trim(), rename: true});
+    const n = prompt('Name this hub (shown at the top of the page and in the phone app). Leave it empty for no name:', cur);
+    if (n !== null && n.trim() !== cur) spost('setup/site', {name: n.trim(), rename: true});
     return;
   }
   if (b.dataset.sgo) {

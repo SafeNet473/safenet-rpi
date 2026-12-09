@@ -185,9 +185,17 @@ class Keys:
     def get(self, wid: int):
         return self.load().get(str(wid))
 
+    def drop(self, wid: int) -> None:
+        d = self.load()
+        if d.pop(str(wid), None) is not None:
+            self._write(d)
+
     def put(self, wid: int, key_hex: str) -> None:
         d = self.load()
         d[str(wid)] = key_hex
+        self._write(d)
+
+    def _write(self, d: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self.path.parent)
         with os.fdopen(fd, "w") as f:

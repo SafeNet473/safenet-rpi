@@ -262,6 +262,7 @@ class State:
         self.sched_done = sn_schedule.load_done(self.sched_done_path)  # slots delivered (or given up)
         self.sched_jobs = {}  # slot key -> {"wid", "id", "t", "last_send"}
         self.setup = None     # sn_setup.Setup: boards on the Pi's USB to set up
+        self.removed = set()  # wearables forgotten (forget_wearable): the page hides their old alerts' cards
         self.contacts = sn_contacts.DEFAULT_PATH  # each wearer's family numbers
         self.site_numbers = []  # TWILIO_TO: never sent to the page unmasked
         self.pin_fails, self.pin_locked_until = 0, 0.0
@@ -434,6 +435,42 @@ class State:
         with self.lock:
             ids = {k for k in self.wearables if k.isdigit()} | set(self.names["wearables"]) | regd
             return {w: self.names["wearables"].get(w) or f"Wearable {w}" for w in ids}
+
+    def forget_wearable(self, wid, why, move_to=None):
+        """The hub forgets wearable wid: its name, family numbers, reminder
+        times, live entry, and (through guided setup) its registry entry and
+        voice key. With move_to (set up again under a new number) the name,
+        numbers and times move there instead, unless it already has its own.
+        Past alerts stay in the log. If wid is heard again it comes back as
+        an unnamed wearable: a board that still beacons is never ignored."""
+        wid, to = str(wid), (str(move_to) if move_to is not None else None)
+        with self.lock:
+            name = self.names["wearables"].pop(wid, None)
+            if to and name and to not in self.names["wearables"]:
+                self.names["wearables"][to] = name
+            save_names(self.names_path, self.names)
+            self.wearables.pop(wid, None)
+            self.removed.add(wid)
+            if to:
+                self.removed.discard(to)
+        c = sn_contacts.remove_wearable(wid, self.contacts)
+        if to and c and to not in sn_contacts.load(self.contacts)["wearables"]:
+            sn_contacts.set_wearable(to, c["numbers"], c["site_list"], self.contacts)
+        try:
+            sched = sn_schedule.load(self.schedule)
+        except (OSError, ValueError):
+            sched = {}
+        if wid in sched:
+            items = sched.pop(wid)
+            if to and items and not sched.get(to):
+                sched[to] = items
+            sn_schedule.save(sched, self.schedule)
+        if self.setup and self.setup.ok and not to:
+            self.setup.forget("wearable", int(wid))
+        with self.lock:
+            self.event("root", f"Wearable {wid} {why}: " + (
+                f"its name and numbers moved to Wearable {to}" if to else
+                "the hub forgot it (name, numbers, reminders, call key)"))
 
     def ids_in_use(self, role):
         """IDs of the anchors (HELLO, inventory) or wearables this page knows,
@@ -802,6 +839,7 @@ class State:
                 "alerts": [dict(x, age=now - x["wall"]) for x in self.alerts[-20:]],
                 "rooms": dict(self.names["rooms"]),
                 "wnames": dict(self.names["wearables"]),
+                "removed": sorted(self.removed - set(self.wearables)),
                 "notify": self.notify,
                 "not_worn_s": self.not_worn_s,
                 "low_batt_pct": self.low_batt_pct,
@@ -983,7 +1021,7 @@ def make_handler(state):
             if self.path == "/room":
                 self.post_room()
                 return
-            if self.path in ("/wearer", "/wearer/calls"):
+            if self.path in ("/wearer", "/wearer/calls", "/wearer/remove"):
                 self.post_wearer()
                 return
             if self.path == "/schedule":
@@ -1170,10 +1208,10 @@ def make_handler(state):
                             state.event("msg", f"Factory reset of the board on {d['port']}")
                 elif what == "site":
                     name = str(d.get("name", "")).strip()
-                    if not name:
-                        raise ValueError("no name")
-                    if d.get("rename"):
+                    if d.get("rename"):  # an empty name is allowed: the page then shows none
                         why = "" if st.rename_site(name) else "this hub has no site yet"
+                    elif not name:
+                        raise ValueError("no name")
                     else:
                         why = "" if st.create_site(name) else "this hub already has a site"
                 else:
@@ -1230,6 +1268,17 @@ def make_handler(state):
                 why = state.pin_ok(d.get("pin"))
                 if why:
                     self.reply(429 if "try again" in why else 409 if "no setup PIN" in why else 403, why)
+                    return
+                if self.path == "/wearer/remove":
+                    with state.lock:
+                        busy = any(str(x["w"]) == str(wid) and not x["acked"] for x in state.alerts)
+                        c = state.wearables.get(str(wid), {}).get("call")
+                        busy = busy or bool(c and not c.get("final"))
+                    if busy:
+                        self.reply(409, "it has an open alert or a call: acknowledge or end it first")
+                        return
+                    state.forget_wearable(wid, "removed from the system")
+                    self.reply(204)
                     return
                 nums = d.get("numbers") or []
                 if not isinstance(nums, list):
@@ -1397,7 +1446,11 @@ def main():
                                     + (f" ({name})" if name else ""))
             if role == "wearable" and name:
                 state.set_wearer(wid, name)
-        state.setup = sn_setup.Setup(on_done=set_up, taken=state.ids_in_use)
+        def forgot(role, old, new):
+            if role == "wearable":
+                state.forget_wearable(old, f"set up again as {new}" if new else "factory reset",
+                                      move_to=new)
+        state.setup = sn_setup.Setup(on_done=set_up, taken=state.ids_in_use, on_forget=forgot)
         state.setup.start()
     threading.Thread(target=reader, args=(state, log, not args.port), daemon=True).start()
 
