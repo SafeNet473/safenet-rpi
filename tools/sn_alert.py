@@ -252,6 +252,9 @@ class Alerter:
         t_alert = time.time()
         deadline = time.monotonic() + cfg.locate_wait
         a = self.get(n)
+        # Timestamped by the journal (safenet-dash runs python3 -u): the latency test's
+        # "alert reached the Pi" point, on the Pi's NTP clock.
+        print(f"alert #{n}: received, {a.get('kind')} from wearable {a.get('w')}", flush=True)
         while not (a["located"] or a["acked"]) and time.monotonic() < deadline:
             time.sleep(0.2)
             a = self.get(n)
@@ -324,6 +327,7 @@ class Alerter:
                 self.log("bad", f"Alert #{n}: call to {mask(to)} failed: {e}")
                 continue
             self.log("call", f"Alert #{n}: calling {mask(to)} (round {rnd})")
+            print(f"alert #{n}: calling {mask(to)} (round {rnd})", flush=True)
             threading.Thread(target=self._watch_call, args=(n, to, sid), daemon=True).start()
 
     def _allow_call(self):
@@ -338,14 +342,20 @@ class Alerter:
 
     def _watch_call(self, n, to, sid):
         """Report how the call ended: completed (picked up) / no-answer / busy / failed."""
-        status = "unknown"
-        for _ in range(36):  # 3 min
-            time.sleep(5)
+        status, seen = "unknown", None
+        end = time.monotonic() + 180  # 3 min
+        while time.monotonic() < end:
+            # Every second, and each change printed (journal-timestamped): the first
+            # "ringing" is when the phone started to ring, for the latency test.
+            time.sleep(1)
             try:
                 status = call_status(self.cfg, sid)
             except Exception as e:
                 status = f"status unavailable ({e})"
                 continue
+            if status != seen:
+                seen = status
+                print(f"alert #{n}: call to {mask(to)} {status}", flush=True)
             if status in FINAL_STATUS:
                 break
         kind = "call" if status == "completed" else "bad"
