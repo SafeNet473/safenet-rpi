@@ -221,7 +221,12 @@ def load_names(path):
     # anchor's ID but not its MAC; rooms (MAC -> room) is the page's own.
     return {"rooms": {k.lower(): str(v) for k, v in d.get("rooms", {}).items()},
             "anchor_rooms": {str(k): str(v) for k, v in d.get("anchor_rooms", {}).items()},
-            "wearables": {str(k): str(v) for k, v in d.get("wearables", {}).items()}}
+            "wearables": {str(k): str(v) for k, v in d.get("wearables", {}).items()},
+            # Every wearable this hub has heard (anchors or a phone alert), with
+            # when it was first heard; only a Factory reset or Remove takes one
+            # out. The heard list itself is lost on a restart, and a wearable
+            # away from the anchors is the one the relay phone must keep watching.
+            "seen": {str(k): float(v) for k, v in d.get("seen", {}).items() if str(k).isdigit()}}
 
 
 class NameTaken(ValueError):
@@ -468,7 +473,7 @@ class State:
     def known_wearable(self, wid):
         """wid is named on this hub or set up through it (the registry). Called
         with the lock held."""
-        if str(wid) in self.names["wearables"]:
+        if str(wid) in self.names["wearables"] or str(wid) in self.names["seen"]:
             return True
         try:
             with open(self.registry_path) as f:
@@ -479,7 +484,8 @@ class State:
 
     def phone_wearers(self):
         """{wid: name} for the relay phone (QR and /phone/<token>/wearers):
-        wearables heard, named, or set up on this hub."""
+        wearables heard (now or ever: names["seen"]), named, or set up on this
+        hub."""
         regd = set()
         try:
             with open(self.registry_path) as f:
@@ -488,8 +494,22 @@ class State:
         except (OSError, ValueError, TypeError, KeyError):
             pass
         with self.lock:
-            ids = {k for k in self.wearables if k.isdigit()} | set(self.names["wearables"]) | regd
+            ids = ({k for k in self.wearables if k.isdigit()} | set(self.names["wearables"])
+                   | set(self.names["seen"]) | regd)
             return {w: self.names["wearables"].get(w) or f"Wearable {w}" for w in ids}
+
+    def remember_seen(self, now):
+        """Adds every wearable heard (or reported by a relay phone's alert) to
+        names["seen"], and saves it when that changed. Call under self.lock,
+        every few seconds. A removed wearable's old alerts don't bring it back;
+        hearing it again does."""
+        ids = {k for k in self.wearables if k.isdigit()}
+        ids |= {str(x["w"]) for x in self.alerts if str(x["w"]).isdigit()} - self.removed
+        new = ids - set(self.names["seen"])
+        if new:
+            for w in new:
+                self.names["seen"][w] = now
+            save_names(self.names_path, self.names)
 
     def forget_wearable(self, wid, why, move_to=None):
         """The hub forgets wearable wid: its name, family numbers, reminder
@@ -501,6 +521,7 @@ class State:
         wid, to = str(wid), (str(move_to) if move_to is not None else None)
         with self.lock:
             name = self.names["wearables"].pop(wid, None)
+            self.names["seen"].pop(wid, None)
             if to and name and to not in self.names["wearables"]:
                 self.names["wearables"][to] = name
             save_names(self.names_path, self.names)
@@ -902,6 +923,8 @@ class State:
                 "rooms": dict(self.names["rooms"]),
                 "wnames": dict(self.names["wearables"]),
                 "removed": sorted(self.removed - set(self.wearables)),
+                # Heard at some time, maybe not since this restart: the page keeps their cards (OFFLINE).
+                "known": sorted(self.names["seen"], key=int),
                 "notify": self.notify,
                 "not_worn_s": self.not_worn_s,
                 "low_batt_pct": self.low_batt_pct,
@@ -1535,6 +1558,7 @@ def main():
             try:
                 with state.lock:
                     state.remind_tick(time.time())
+                    state.remember_seen(time.time())
             except Exception as e:  # never stop the schedule over one bad tick
                 print(f"remind_tick: {e!r}", flush=True)
     threading.Thread(target=remind_ticker, daemon=True).start()

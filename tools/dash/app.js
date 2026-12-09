@@ -126,7 +126,7 @@ function residents(s) {
   const byId = {};
   for (const w of s.wearables) byId[String(w.id)] = w;
   const ids = new Set([...Object.keys(byId), ...Object.keys(s.wnames || {}),
-    ...Object.keys((s.contacts || {}).wearables || {}), ...s.alerts.map(x => String(x.w))]);
+    ...Object.keys((s.contacts || {}).wearables || {}), ...s.alerts.map(x => String(x.w)), ...(s.known || []).map(String)]);
   const gone = new Set((s.removed || []).map(String)); // removed from the system, not heard since
   return [...ids].filter(id => /^\d+$/.test(id) && (byId[id] || !gone.has(id))).map(id => {
     const w = byId[id] || null;
