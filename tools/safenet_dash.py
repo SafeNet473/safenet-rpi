@@ -89,7 +89,8 @@ tunnel passes it) for the current list: {"company", "site", "wearers": [{"id",
 "name"}]}, wearables heard, named or set up here. Wrong token: 404.
 
 Setup cards: the user can choose the board's number ("id" in /setup/start;
-an ID another board has gets 412 and needs "force"), and Factory reset
+an ID another board has, or a wearer name another wearable has, is refused
+with 409: the page turns that box red first), and Factory reset
 (/setup/reset) sends SN ERASE and drops the board from the registry.
 
 Everything the root prints is also saved to logs/raw/walk_<date>.log with
@@ -223,6 +224,16 @@ def load_names(path):
             "wearables": {str(k): str(v) for k, v in d.get("wearables", {}).items()}}
 
 
+class NameTaken(ValueError):
+    """A name another anchor or wearable already has (the text is for the user)."""
+
+
+def same_name(name):
+    """A name as compared for clashes: case, and spaces at the ends or doubled,
+    don't make two names different."""
+    return " ".join(str(name or "").split()).casefold()
+
+
 def save_names(path, names):
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
@@ -344,10 +355,37 @@ class State:
         with self.lock:
             self.event(kind, text)
 
+    def room_holder(self, mac, room):
+        """The anchor (label) that already has room name `room`, other than mac;
+        None if free. Two anchors with one name can't be told apart on the page
+        or in a fall alert. Call with the lock held."""
+        key = same_name(room)
+        if not key:
+            return None
+        for m, r in self.names["rooms"].items():
+            if m != mac and same_name(r) == key:
+                return self.name(m) if m in self.anchors else f"the anchor {m}"
+        return None
+
+    def wearer_holder(self, wids, name):
+        """The wearable ID (str) that already has this wearer name, other than
+        those in wids; None if free. Call with the lock held."""
+        key, skip = same_name(name), {str(w) for w in wids if w is not None}
+        if not key:
+            return None
+        for w, n in self.names["wearables"].items():
+            if w not in skip and same_name(n) == key:
+                return w
+        return None
+
     def set_room(self, mac, room):
         """Name the room of the anchor with this MAC (empty clears it). Also kept
-        by anchor ID in anchor_rooms, for the call bridge, when the ID is known."""
+        by anchor ID in anchor_rooms, for the call bridge, when the ID is known.
+        Raises NameTaken if another anchor has the name."""
         with self.lock:
+            holder = self.room_holder(mac, room)
+            if holder:
+                raise NameTaken(f"{holder} is already called \"{room}\": pick another name")
             a = self.anchors.get(mac)
             aid = (a["id"] if a else None) or KNOWN.get(mac)
             if room:
@@ -361,8 +399,13 @@ class State:
             save_names(self.names_path, self.names)
 
     def set_wearer(self, wid, name):
-        """The wearer's name for wearable wid; an empty name clears it."""
+        """The wearer's name for wearable wid; an empty name clears it. Raises
+        NameTaken if another wearable has the name."""
         with self.lock:
+            holder = self.wearer_holder([wid], name)
+            if holder:
+                raise NameTaken(f"Wearable {holder} is already {self.names['wearables'][holder]}'s: "
+                                "pick another name")
             if name:
                 self.names["wearables"][str(wid)] = name
             else:
@@ -1197,11 +1240,10 @@ def make_handler(state):
             self.wfile.write(body)
 
         def post_setup(self):
-            """Guided setup: /setup/start {"port", "name", "move", "id", "force"},
+            """Guided setup: /setup/start {"port", "name", "move", "id"},
             /setup/retry {"port"}, /setup/reset {"port"} (factory reset),
             /setup/site {"name", "rename"}. 409 with the reason as text when
-            refused; 412 when the chosen ID needs the user's OK (send again
-            with "force": true)."""
+            refused (a number or wearer name another board has, among others)."""
             st = state.setup
             if not st or not st.ok:
                 self.send_error(404)
@@ -1215,8 +1257,15 @@ def make_handler(state):
                 if what == "start":
                     want = d.get("id")
                     want = None if want in (None, "") else int(want)
-                    why = st.start_setup(str(d["port"]), str(d.get("name", "")), bool(d.get("move")),
-                                         want_id=want, force=bool(d.get("force")))
+                    port, name = str(d["port"]), " ".join(str(d.get("name", "")).split())[:40]
+                    b = st.boards.get(port) or {}
+                    with state.lock:
+                        # The board keeps its name under its old and its new number.
+                        holder = state.wearer_holder([want, b.get("new_id"), b.get("id")], name) \
+                            if b.get("role") == "wearable" else None
+                        taken = state.names["wearables"].get(holder, name) if holder else ""
+                    why = (f"Wearable {holder} is already {taken}'s: pick another name" if holder
+                           else st.start_setup(port, name, bool(d.get("move")), want_id=want))
                 elif what == "retry":
                     st.retry(str(d["port"]))
                     why = ""
@@ -1279,7 +1328,11 @@ def make_handler(state):
             try:
                 if self.path == "/wearer":
                     name = re.sub(r"[\x00-\x1f]", "", str(d.get("name", ""))).strip()[:40]
-                    state.set_wearer(wid, name)
+                    try:
+                        state.set_wearer(wid, name)
+                    except NameTaken as e:
+                        self.reply(409, str(e))
+                        return
                     with state.lock:
                         state.event("root", f"Wearable {wid} is now " + (f"{name}'s" if name else "unnamed"))
                     self.reply(204)
@@ -1357,6 +1410,9 @@ def make_handler(state):
                 if not MAC_RE.fullmatch(mac):
                     raise ValueError("bad mac")
                 state.set_room(mac, room)
+            except NameTaken as e:
+                self.reply(409, str(e))
+                return
             except (ValueError, KeyError, TypeError):
                 self.send_error(400)
                 return

@@ -410,8 +410,17 @@ function buildDrawer() {
   $('dcall').onclick = () => callCmd('call');
   $('dend').onclick = () => callCmd('end');
   $('dbody').querySelectorAll('[data-remind]').forEach(b => b.onclick = () => sendRemind(+b.dataset.remind));
+  const nameCheck = () => {
+    const name = $('dnamein').value, h = wearerHolder(S, [id], name);
+    const ok = flagTaken($('dnamein'), h ? `Wearable ${h} is already called "${name.trim()}": pick another name` : '');
+    $('dnameform').querySelector('button[type=submit]').disabled = !ok;
+    return ok;
+  };
+  $('dnamein').oninput = nameCheck;
+  nameCheck();
   $('dnameform').onsubmit = async e => {
     e.preventDefault();
+    if (!nameCheck()) return;
     const name = $('dnamein').value.trim(), m = $('dnamemsg');
     try {
       const r = await post('wearer', {id: +id, name});
@@ -506,6 +515,38 @@ function updateDrawer(s) {
     + `<div class="muted" style="font-size:14px">${esc(SITE_LIST[cw.site_list] || cw.site_list)}${(s.contacts || {}).pin_set ? '' : ' · set a setup PIN on the hub first (python3 tools/sn_contacts.py pin)'}</div>`;
 }
 
+/* ------------------------------------------------- names and numbers in use */
+// Two wearables (or anchors) with one name or number get mixed up: on the page,
+// in alerts and in calls. A box holding one that's taken turns red, says who
+// has it, and its button is off; the hub refuses it too (409).
+function sameName(n) { return String(n || '').trim().split(/\s+/).filter(Boolean).join(' ').toLowerCase(); }
+function wearerHolder(s, skip, name) {
+  const key = sameName(name), not = new Set(skip.filter(x => x !== null && x !== undefined && x !== '').map(String));
+  if (!key) return null;
+  for (const [w, n] of Object.entries((s && s.wnames) || {})) if (!not.has(w) && sameName(n) === key) return w;
+  return null;
+}
+function roomHolder(s, mac, name) {
+  const key = sameName(name);
+  if (!key) return null;
+  for (const [m, r] of Object.entries((s && s.rooms) || {})) {
+    if (m === mac || sameName(r) !== key) continue;
+    const a = ((s && s.anchors) || []).find(x => x.mac === m);
+    return a && a.id ? `Anchor ${a.id}` : `the anchor ${m}`;
+  }
+  return null;
+}
+function flagTaken(input, why) {
+  // Red box plus the reason under it; why = '' clears both.
+  input.classList.toggle('taken', !!why);
+  input.setAttribute('aria-invalid', why ? 'true' : 'false');
+  const host = input.closest('.field') || input.closest('.room-row') || input.parentElement;
+  let m = host.querySelector(':scope > .taken-msg');
+  if (why && !m) { m = document.createElement('div'); m.className = 'taken-msg'; host.appendChild(m); }
+  if (m) { m.textContent = why || ''; m.hidden = !why; }
+  return !why;
+}
+
 /* ------------------------------------------------------------ setup view */
 let setupTyping = false, snames = {}, sids = {};
 const ID_RANGE = {anchor: [1, 63], wearable: [64, 254]};
@@ -562,19 +603,37 @@ function renderSetup(s) {
   }).join('') : `<div class="empty"><strong>No new boards plugged in</strong>${st.ok ? 'Waiting for a USB connection.' : 'Guided setup is off.'}</div>`;
   document.querySelectorAll('#view-setup [data-sname], #view-setup [data-sid], #sitename').forEach(i => {
     i.onfocus = () => setupTyping = true;
-    if (i.dataset.sname) i.oninput = () => snames[i.dataset.sname] = i.value;
-    if (i.dataset.sid) i.oninput = () => sids[i.dataset.sid] = i.value;
+    if (i.dataset.sname) i.oninput = () => { snames[i.dataset.sname] = i.value; setupCheck(i.dataset.sname); };
+    if (i.dataset.sid) i.oninput = () => { sids[i.dataset.sid] = i.value; setupCheck(i.dataset.sid); };
     i.onblur = () => setTimeout(() => setupTyping = false, 300);
   });
+  boards.forEach(b => setupCheck(b.port));
   renderRooms(s);
+}
+function setupCheck(port) {
+  // The setup card's number and name boxes: red when another board has them.
+  const b = (((S && S.setup) || {}).boards || []).find(x => x.port === port);
+  const n = document.querySelector(`[data-sid="${CSS.escape(port)}"]`);
+  const i = document.querySelector(`[data-sname="${CSS.escape(port)}"]`);
+  const go = document.querySelector(`[data-sgo="${CSS.escape(port)}"]`);
+  if (!b || !n) return true;
+  const [lo, hi] = ID_RANGE[b.role] || [1, 254], v = n.value.trim(), want = +v;
+  let why = '';
+  if (v !== '' && (!/^\d+$/.test(v) || want < lo || want > hi)) why = `Pick a number from ${lo} to ${hi}`;
+  else if (v !== '' && want !== b.new_id && (b.taken || []).includes(want))
+    why = `${b.role === 'anchor' ? 'Anchor' : 'Wearable'} ${want} is already in use: pick another number`;
+  let ok = flagTaken(n, why);
+  if (i) {
+    const h = wearerHolder(S, [v === '' ? b.new_id : want, b.new_id, b.id], i.value);
+    ok = flagTaken(i, h ? `Wearable ${h} is already called "${i.value.trim()}": pick another name` : '') && ok;
+  }
+  if (go) go.disabled = !ok;
+  return ok;
 }
 async function spost(path, body) {
   try {
-    let r = await post(path, body);
-    // 412: the chosen ID is held by another board; go ahead only if the user says so.
-    if (r.status === 412 && confirm((await r.text()) + '\n\nSet it up with this number anyway?'))
-      r = await post(path, {...body, force: true});
-    if (!r.ok && r.status !== 412) alert((await r.text()) || 'Error ' + r.status);
+    const r = await post(path, body);
+    if (!r.ok) alert((await r.text()) || 'Error ' + r.status);
   } catch (e) { alert('Dashboard not reachable'); }
   setupTyping = false; tick();
 }
@@ -593,6 +652,7 @@ $('view-setup').addEventListener('click', e => {
     const n = document.querySelector(`[data-sid="${CSS.escape(port)}"]`);
     const want = n ? n.value.trim() : '';
     if (want && !/^\d+$/.test(want)) { alert('The number must be a whole number.'); return; }
+    if (!setupCheck(port)) return;
     b.disabled = true;
     spost('setup/start', {port, name: i ? i.value.trim() : '', move: b.dataset.move === '1', id: want === '' ? null : +want})
       .then(() => { delete sids[port]; delete snames[port]; }); return;
@@ -607,20 +667,32 @@ $('view-setup').addEventListener('click', e => {
   if (b.dataset.sretry) spost('setup/retry', {port: b.dataset.sretry});
 });
 
-let roomsEditing = false;
+let roomsEditing = false, roomBad = null; // roomBad: {mac, value, why}, a taken name not saved
 function renderRooms(s) {
   if (roomsEditing) return;
+  if (roomBad && !s.anchors.some(a => a.mac === roomBad.mac)) roomBad = null;
   $('rooms').innerHTML = s.anchors.length ? s.anchors.map(a => `<div class="room-row">
       <div class="aname">${esc(a.id ? 'Anchor ' + a.id : 'Anchor ?')}<small>${esc(a.mac)}</small></div>
-      <input class="text" data-mac="${esc(a.mac)}" placeholder="Room name, e.g. Kitchen" value="${esc((s.rooms || {})[a.mac] || '')}"></div>`).join('')
+      <input class="text" data-mac="${esc(a.mac)}" placeholder="Room name, e.g. Kitchen" value="${esc(roomBad && roomBad.mac === a.mac ? roomBad.value : (s.rooms || {})[a.mac] || '')}"></div>`).join('')
     : '<span class="muted">No anchors heard yet.</span>';
+  const why = (mac, v) => { const h = roomHolder(S, mac, v); return h ? `${h} is already called "${v.trim()}": pick another name` : ''; };
   $('rooms').querySelectorAll('input').forEach(i => {
+    if (roomBad && roomBad.mac === i.dataset.mac) flagTaken(i, roomBad.why);
+    i.oninput = () => flagTaken(i, why(i.dataset.mac, i.value));
     i.onfocus = () => roomsEditing = true;
-    i.onblur = () => {
+    i.onblur = async () => {
       roomsEditing = false;
-      const v = i.value.trim();
-      if (v !== ((S && S.rooms) || {})[i.dataset.mac] && !(v === '' && !((S && S.rooms) || {})[i.dataset.mac]))
-        post('room', {mac: i.dataset.mac, name: v}).catch(() => {});
+      const mac = i.dataset.mac, v = i.value.trim(), saved = ((S && S.rooms) || {})[mac];
+      const w = why(mac, v);
+      if (w) { roomBad = {mac, value: i.value, why: w}; flagTaken(i, w); return; } // kept red, not saved
+      if (roomBad && roomBad.mac === mac) roomBad = null;
+      flagTaken(i, '');
+      if (v !== saved && !(v === '' && !saved)) {
+        try {
+          const r = await post('room', {mac, name: v});
+          if (r.status === 409) { roomBad = {mac, value: i.value, why: await r.text()}; flagTaken(i, roomBad.why); }
+        } catch (e) {}
+      }
     };
     i.onkeydown = e => { if (e.key === 'Enter') i.blur(); };
   });

@@ -245,6 +245,8 @@ class Setup:
                                           taken=self._taken(info))
         except sp.SetupError as e:
             return dict(out, state="failed", msg=str(e))
+        held, heard = self.blocked_ids(info)
+        out["taken"] = sorted(held | heard)  # the page turns the number box red on these
         other = sp.company_of(info)
         if out["prov"] and other != reg.company:
             return dict(out, state="other", new_id=new_id,
@@ -259,40 +261,50 @@ class Setup:
             return set()
 
     # ------------------------------------------------------------------ setting up
+    def blocked_ids(self, info):
+        """The IDs this board may not take: given to another board set up on this
+        hub, or heard from another board (the dashboard's taken()). Its own ID
+        for this company is never blocked: the board heard may be itself."""
+        role = info.get("role")
+        reg = self.registry()
+        uid = info.get("uid")
+        held = {d["id"] for d in reg.devices
+                if d["kind"] == "nrf" and d["role"] == role and d["uid"] != uid}
+        heard = self._taken(info)
+        if reg.company and sp.company_of(info) == reg.company:
+            heard.discard(_int(info.get("id")))
+        return held, heard - held
+
     def id_conflict(self, info, want):
-        """Why giving this board ID want needs the user's OK ("" if it doesn't),
-        or raises ValueError if it can't have that ID at all."""
+        """Why this board can't have ID want ("" if it can). Two boards with one
+        number get mixed up (locations, alerts, calls), so this is a refusal,
+        not a question: free the number first."""
         role = info.get("role")
         ids = sp.ANCHOR_IDS if role == "anchor" else sp.WEARABLE_IDS
         if want not in ids:
-            raise ValueError(f"a {role} ID is {ids.start} to {ids.stop - 1}")
-        reg = self.registry()
-        uid = info.get("uid")
-        for d in reg.devices:
-            if d["kind"] == "nrf" and d["role"] == role and d["id"] == want and d["uid"] != uid:
-                return (f"{role.capitalize()} {want} is already given to another {role} set up on "
-                        f"this hub. Setting this one up as {want} takes the ID from that one.")
-        own = _int(info.get("id")) == want and sp.company_of(info) == reg.company
-        if want in self._taken(info) and not own:
-            return (f"The hub has heard a {role} {want} recently. If that was this board before "
-                    f"a reset, go ahead; if it is another board, the two will be mixed up.")
+            return f"a {role} number is {ids.start} to {ids.stop - 1}"
+        held, heard = self.blocked_ids(info)
+        if want in held:
+            how = ("remove it from the system (its panel) or factory reset it first"
+                   if role == "wearable" else "factory reset it first")
+            return (f"{role.capitalize()} {want} is already another {role} set up on this hub: "
+                    f"pick another number, or {how}")
+        if want in heard:
+            return (f"another {role} is already using number {want}: pick another number "
+                    f"(two {role}s with one number get mixed up)")
         return ""
 
-    def start_setup(self, port, name="", move=False, want_id=None, force=False):
+    def start_setup(self, port, name="", move=False, want_id=None):
         """Returns "" when started, else why not. want_id: the ID the user chose
-        (None = the one the card offers). A reply starting "confirm: " needs
-        the user's OK: call again with force=True."""
+        (None = the one the card offers); one another board has is refused."""
         with self.lock:
             b = self.boards.get(port)
             info, offered = (b.get("info"), b.get("new_id")) if b else (None, None)
         if want_id is not None and want_id != offered and info:
             # Outside the lock: the dashboard's taken() takes its own.
-            try:
-                why = self.id_conflict(info, want_id)
-            except ValueError as e:
-                return str(e)
-            if why and not force:
-                return "confirm: " + why
+            why = self.id_conflict(info, want_id)
+            if why:
+                return why
         else:
             want_id = None
         with self.lock:
@@ -400,12 +412,6 @@ class Setup:
             old = known["id"] if known else None
             role, dev_id, key_hex, cmd = sp.plan_nrf(info, reg, self.keys, taken=self._taken(info),
                                                      want_id=want_id)
-            if want_id is not None:
-                # The user chose it (and OK'd taking it): another board of this
-                # hub that had it gives it up when this one is recorded.
-                reg.devices = [d for d in reg.devices if not (
-                    d["kind"] == "nrf" and d["role"] == role and d["id"] == dev_id
-                    and d["uid"] != info.get("uid"))]
             step(f"Giving it {role} ID {dev_id} and company 0x{reg.company:04X}"
                  + (", with a new voice key" if role == "wearable" and not self.keys.get(dev_id) else ""))
             ok = sp.apply_identity(port, "nrf", info, reg, self.keys, role, dev_id, key_hex, cmd,

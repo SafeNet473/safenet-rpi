@@ -268,6 +268,10 @@ h2 {
 .stack { display: flex; flex-direction: column; gap: 14px; }
 .msg { min-height: 1.5em; font-size: 14px; margin-top: 10px; }
 .msg.err { color: var(--alert); font-weight: 600; }
+/* A name or number another board already has (app.js flagTaken). */
+.field input.taken, input.text.taken { border-color: var(--alert-solid); background: var(--alert-bg); box-shadow: 0 0 0 1px var(--alert-solid); }
+.taken-msg { color: var(--alert); font-size: 13px; font-weight: 600; margin-top: 4px; }
+.room-row .taken-msg { grid-column: 2; margin-top: -8px; }
 .msg.okm { color: var(--ok); font-weight: 600; }
 
 /* ---------------------------------------------------------------- drawer */

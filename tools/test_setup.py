@@ -332,21 +332,28 @@ wd = board("wearable", "wd", fake_board="safenet_wearable", fake_uid="d1d1d1d1d1
 plugged_ports[wd] = "wd"
 b = wait(wd, ("ready",))
 k91 = json.loads(keys_path.read_text())["91"]
+check("the card lists the numbers it can't have", 91 in b.get("taken", []) and 97 in b["taken"])
 code, why = post("/setup/start", {"port": wd, "id": 91})
-check("ID held by another registered board -> 412 asking to confirm", code == 412 and "already given" in why)
+check("ID held by another registered board -> 409, refused", code == 409 and "already another wearable" in why)
+code, why = post("/setup/start", {"port": wd, "id": 91, "force": True})
+check("force doesn't override it any more", code == 409)
 check("nothing started", wait(wd, ("ready",), 1)["state"] == "ready")
-check("force -> 204", post("/setup/start", {"port": wd, "id": 91, "force": True})[0] == 204)
-b = wait(wd, ("done", "failed"), 30)
 reg = sp.Registry.load(reg_path)
 holders = [x["uid"] for x in reg.devices if x["kind"] == "nrf" and x["role"] == "wearable" and x["id"] == 91]
-check("taken over: only the new board holds 91", b["state"] == "done" and holders == ["d1d1d1d1d1d1d1d1"])
-check("taken over: a fresh voice key", json.loads(keys_path.read_text())["91"] != k91)
+check("91 still held by its board, same key", holders != ["d1d1d1d1d1d1d1d1"] and len(holders) == 1
+      and json.loads(keys_path.read_text())["91"] == k91)
+code, why = post("/setup/start", {"port": wd, "id": 98, "name": "  grandma "})
+check("a wearer name another wearable has -> 409", code == 409 and "Grandma" in why and "91" in why)
+check("still nothing started", wait(wd, ("ready",), 1)["state"] == "ready")
 state.wearables["120"] = {"moves": 0}  # heard, never set up here
 we = board("wearable", "we", fake_board="safenet_wearable", fake_uid="e1e1e1e1e1e1e1e1")
 plugged_ports[we] = "we"
-wait(we, ("ready",))
+b = wait(we, ("ready",))
+check("a heard number is listed as taken", 120 in b.get("taken", []))
 code, why = post("/setup/start", {"port": we, "id": 120})
-check("ID heard recently -> 412", code == 412 and "heard" in why)
+check("ID heard recently -> 409, refused", code == 409 and "already using number 120" in why)
+check("wd set up as a free 99 instead -> 204", post("/setup/start", {"port": wd, "id": 99})[0] == 204)
+check("wd is 99", wait(wd, ("done", "failed"), 30)["state"] == "done")
 
 # --- factory reset from the page
 check("reset -> 204", post("/setup/reset", {"port": wc})[0] == 204)
@@ -390,19 +397,20 @@ def forgot(role, old, new):
 
 
 st.on_forget = forgot
-sn_contacts.set_wearable(91, ["+17345550101"], "if_empty", state.contacts)
-sn_schedule.set_wearable(91, [{"at": "08:00", "id": 1}], state.schedule)
-state.wearables["91"] = {"moves": 0}
-check("reset of wearable 91 (wd) -> 204", post("/setup/reset", {"port": wd})[0] == 204)
+sn_contacts.set_wearable(99, ["+17345550101"], "if_empty", state.contacts)
+sn_schedule.set_wearable(99, [{"at": "08:00", "id": 1}], state.schedule)
+state.wearables["99"] = {"moves": 0}
+state.set_wearer(99, "Bea")
+check("reset of wearable 99 (wd) -> 204", post("/setup/reset", {"port": wd})[0] == 204)
 b = wait(wd, ("ready", "failed"), 30)
-check(f"reset: says the hub forgot 91 ({b['steps'][-1]})", "forgot wearable 91" in b["steps"][-1])
+check(f"reset: says the hub forgot 99 ({b['steps'][-1]})", "forgot wearable 99" in b["steps"][-1])
 check("reset: name, numbers, reminders, key and live entry gone",
-      "91" not in state.names["wearables"] and "91" not in sn_contacts.load(state.contacts)["wearables"]
-      and "91" not in sn_schedule.load(state.schedule) and "91" not in json.loads(keys_path.read_text())
-      and "91" not in state.wearables)
+      "99" not in state.names["wearables"] and "99" not in sn_contacts.load(state.contacts)["wearables"]
+      and "99" not in sn_schedule.load(state.schedule) and "99" not in json.loads(keys_path.read_text())
+      and "99" not in state.wearables)
 j = json.loads(urllib.request.urlopen(f"{base}/phone/{tok}/wearers", timeout=5).read())
-check("reset: the phone's list drops 91", 91 not in [x["id"] for x in j["wearers"]])
-check("reset: /state lists 91 as removed", "91" in json.loads(urllib.request.urlopen(base + "/state").read())["removed"])
+check("reset: the phone's list drops 99", 99 not in [x["id"] for x in j["wearers"]])
+check("reset: /state lists 99 as removed", "99" in json.loads(urllib.request.urlopen(base + "/state").read())["removed"])
 
 check("wd set up as 100 -> 204", post("/setup/start", {"port": wd, "id": 100})[0] == 204)
 check("wd is 100", wait(wd, ("done", "failed"), 30)["state"] == "done")
