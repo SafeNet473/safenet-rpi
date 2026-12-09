@@ -132,6 +132,11 @@ ws = [p.split(":", 1) for p in uri.split("&w=", 1)[1].split(",")]
 check("uri w sorted by id, names encoded", [(a, unquote(b)) for a, b in ws]
       == [("64", "Ada"), ("91", "Walter: Brooks, Jr."), ("100", "Zoë")])
 check("uri c pads small company ids", "&c=00A1&" in d.phone_setup_uri("http://x", "t", 0xA1, "s", {}))
+check("uri without ntfy has no n=", "&n=" not in uri)
+un = d.phone_setup_uri("http://x", "t", 0xFFFE, "s", {}, "safenet-g17")
+check("uri n = ntfy topic, no ns for ntfy.sh", un.endswith("&n=safenet-g17") and "&ns=" not in un)
+uns = d.phone_setup_uri("http://x", "t", 0xFFFE, "s", {}, "g17", "https://ntfy.example.org/")
+check("uri ns = own ntfy server", parse_qs(urlsplit(uns).query)["ns"] == ["https://ntfy.example.org"])
 
 # --- GET /setup/phone-qr
 code, why, _ = req("/setup/phone-qr?pin=1234")

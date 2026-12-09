@@ -34,12 +34,10 @@ gets a line. Information only: no push, no call. A wearable in a call doesn't
 beacon, so its worn state is the one from before the call.
 
 Battery: wearables with a battery monitor (the PCB) report batt=<%> vbat=<mV>
-chg=<state> on every SIGHT. The page shows a battery icon with 0-4 bars
-(dash/vendor/battery-icons.js), not a percentage: the ADC and the cell curve
-are too rough for one (low at or below --low-batt-pct, $SN_LOW_BATT_PCT,
-default 20; the % and voltage are in the icon's tooltip and the System tab). The log gets a line when it goes low on
-battery ("under 20 %"), when charging starts or finishes, and on a charger
-fault. The level comes
+chg=<state> on every SIGHT. A card shows the level (yellow at or below
+--low-batt-pct, $SN_LOW_BATT_PCT, default 20; red at half that), the voltage
+and the charger state, and the log gets a line when it goes low on battery,
+when charging starts or finishes, and on a charger fault. The level comes
 from the voltage, so it reads high while charging.
 
 Relay phone: the Android relay app (SafeNet473/android-app) POSTs falls, SOS
@@ -116,7 +114,6 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import sn_alert
 import sn_contacts
-import sn_schedule
 import sn_setup
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -140,11 +137,8 @@ STATIC_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=
 CALL_FINAL = {"ENDED", "CANCELLED", "NO_CALL", "NO_VOICE"}
 # Reminder clips the page can send (the same numbers on the wire and the root
 # console; 16 = NO_VOICE is the root's own, during an alarm).
-REMIND_IDS = {1: "meds", 2: "phone", 3: "station", 4: "water"}
-# The wearable repeats a played reminder every 2 min until green
-# (CONFIG_SN_REMIND_REPEAT_S, _FOR_S = 15 min). Not confirmed by then, plus a
-# margin for the beacon to carry it: the nurse is asked to call the resident.
-REMIND_CONFIRM_S = 15 * 60 + 90
+REMIND_IDS = {1: "meds", 2: "phone", 3: "station"}
+NTFY_DEFAULT = "https://ntfy.sh"
 
 PIN_TRIES, PIN_LOCK_S = 5, 300
 # The phone page (/setup/phone?k=) for cameras that won't open a safenet://
@@ -222,12 +216,6 @@ def save_names(path, names):
     os.replace(tmp, path)  # a power cut never leaves half a file
 
 
-def bars(pct):
-    """0-4 battery bars, as the page's icon draws them (battLevel in
-    dash/vendor/battery-icons.js): 0-5 % none, then a bar per 25 %."""
-    return 0 if pct <= 5 else min(4, -(-pct // 25))
-
-
 class State:
     def __init__(self, port, names_path=NAMES_PATH, not_worn_s=30.0, low_batt_pct=20):
         self.lock = threading.Lock()
@@ -248,11 +236,6 @@ class State:
         self.on_alert = None  # called with the alert's n, under self.lock: must not block
         self.notify = ""      # sn_alert.Config.summary(), shown on the page
         self.cancels = set()  # (w, seq) of green presses already handled
-        self.remind_oks = set()  # (w, seq) of REMIND_OK events already handled
-        self.schedule = sn_schedule.DEFAULT_PATH  # each resident's reminder times
-        self.sched_done_path = sn_schedule.DONE_PATH
-        self.sched_done = sn_schedule.load_done(self.sched_done_path)  # slots delivered (or given up)
-        self.sched_jobs = {}  # slot key -> {"wid", "id", "t", "last_send"}
         self.setup = None     # sn_setup.Setup: boards on the Pi's USB to set up
         self.contacts = sn_contacts.DEFAULT_PATH  # each wearer's family numbers
         self.site_numbers = []  # TWILIO_TO: never sent to the page unmasked
@@ -397,7 +380,10 @@ class State:
                     "acked": bool(x["acked"]), "place": self.place(x["anchor"]),
                     "who": self.names["wearables"].get(x["w"], f"wearable {x['w']}"),
                     # Only the relay phone heard it: the wearer is away from the anchors.
-                    "away": x["anchor"] is None and "phone" in x["sources"]}
+                    "away": x["anchor"] is None and "phone" in x["sources"],
+                    # The relay phone's GPS fix, if it sent one (for the push's map link).
+                    **{k: x[k] for k in ("lat", "lon", "accuracy_m", "loc_age_s")
+                       if x.get(k) is not None}}
 
     def anchor(self, mac):
         a = self.anchors.get(mac)
@@ -542,12 +528,6 @@ class State:
                 self.event("stale", "Ignored late " + m["rest"])
             elif kind == "DUP":
                 self.event("dup", "Duplicate dropped: " + m["rest"])
-            elif kind == "ALERT" and kv.get("kind") == "REMIND_OK":
-                self.remind_ok(kv["w"], kv["seq"], now)
-            elif kind == "ALERT" and kv.get("kind", "FALL") not in ("FALL", "SOS", "CANCEL"):
-                # An event kind this dashboard doesn't know (kind=? from an older
-                # root): never an alarm, and never a call to the family.
-                self.event("msg", f"Wearable {kv.get('w')}: event {kv.get('kind')} (seq {kv.get('seq')}), ignored")
             elif kind == "ALERT":
                 # Every anchor in range relays the same fall; (w, seq) is the fall.
                 aid = int(kv["a"])
@@ -598,16 +578,14 @@ class State:
             elif kind in ("REMIND", "REMINDACK", "REMINDFAIL") and "w" in kv:
                 self.remind_line(kind, kv, now)
 
-    def remind(self, wid, rid, slot=None):
+    def remind(self, wid, rid):
         """Send reminder rid (REMIND_IDS) to wearable wid. Call under self.lock.
-        slot: the schedule slot's key when the schedule sent it. False if the
-        root isn't connected."""
+        False if the root isn't connected."""
         ok = self.command(f"remind {wid} {rid}")
         if ok:
             w = self.wearables.setdefault(str(wid), {"moves": 0})
-            w["remind"] = {"id": rid, "seq": None, "status": "requested", "t": time.time(), "slot": slot}
-            self.event("msg", f"Reminder ({REMIND_IDS.get(rid, rid)}) to Wearable {wid}: "
-                              + ("sending (schedule)" if slot else "sending"))
+            w["remind"] = {"id": rid, "seq": None, "status": "requested", "t": time.time()}
+            self.event("msg", f"Reminder ({REMIND_IDS.get(rid, rid)}) to Wearable {wid}: sending")
         else:
             self.event("bad", "Root not connected: reminder not sent")
         return ok
@@ -620,8 +598,7 @@ class State:
         seq = int(kv["seq"]) if "seq" in kv else None
         if kind == "REMIND":
             rid = int(kv.get("id", 0))
-            slot = r.get("slot") if r and r.get("status") == "requested" and r.get("id") == rid else None
-            w["remind"] = {"id": rid, "seq": seq, "status": "sent", "t": now, "slot": slot}
+            w["remind"] = {"id": rid, "seq": seq, "status": "sent", "t": now}
             self.event("msg", f"Reminder ({REMIND_IDS.get(rid, rid)}) to Wearable {wid} sent (seq {seq})")
             return
         if not r or (r.get("seq") is not None and r["seq"] != seq):
@@ -632,87 +609,12 @@ class State:
             return
         what = REMIND_IDS.get(r["id"], r["id"])
         if kind == "REMINDACK":
-            if r.get("status") in ("played", "confirmed", "missed"):
-                return  # every anchor that hears the beacon acks it
-            r.update(seq=seq, status="played", t=now, played=now, a=int(kv["a"]) if "a" in kv else None)
+            r.update(seq=seq, status="played", t=now, a=int(kv["a"]) if "a" in kv else None)
             self.event("msg", f"Reminder ({what}) played on Wearable {wid}"
                               + (f" (via Anchor {kv['a']})" if "a" in kv else ""))
         else:
             r.update(seq=seq, status="failed", t=now)
             self.event("bad", f"Reminder ({what}) to Wearable {wid} not acknowledged in 60 s")
-
-    def remind_ok(self, wid, seq, now):
-        """ALERT kind=REMIND_OK: the wearer pressed green for the reminder that
-        was repeating. Every relaying anchor reports it: once per (w, seq)."""
-        if (wid, seq) in self.remind_oks:
-            return
-        self.remind_oks.add((wid, seq))
-        w = self.wearables.setdefault(wid, {"moves": 0})
-        r = w.get("remind")
-        what = REMIND_IDS.get(r["id"], r["id"]) if r else "?"
-        if r and r.get("status") in ("sent", "played", "missed"):
-            r.update(status="confirmed", t=now, confirmed=now)
-        for x in self.alerts:
-            if x["w"] == wid and x["kind"] == "REMINDER" and not x["acked"]:
-                x.update(acked=now, cancelled=True)
-        self.event("root", f"Wearable {wid} confirmed the {what} reminder (green)")
-
-    def reminder_alert(self, wid, r, why, now):
-        """A nurse alert, not a fall: no family calls (on_alert isn't called)."""
-        x = {"n": len(self.alerts) + 1, "w": wid, "seq": f"R{r.get('seq')}", "kind": "REMINDER",
-             "rid": r["id"], "why": why, "anchor": r.get("a"), "located": bool(r.get("a")),
-             "rssi": None, "wall": now, "acked": None, "sources": ["hub"]}
-        self.alerts.append(x)
-        self.event("bad", f"Wearable {wid}: {REMIND_IDS.get(r['id'], r['id'])} reminder {why}. "
-                          "Please call the resident.")
-
-    def remind_tick(self, now):
-        """About every 5 s, under self.lock: scheduled reminders, retries, and
-        reminders nobody confirmed."""
-        try:
-            sched = sn_schedule.load(self.schedule)
-        except (OSError, ValueError) as e:
-            sched = {}
-            if not getattr(self, "_sched_err", None):
-                self.event("bad", f"Reminder schedule unreadable: {e}")
-            self._sched_err = str(e)
-        else:
-            self._sched_err = None
-        changed = False
-        due = {k: (wid, rid, t) for k, wid, rid, t in sn_schedule.due(sched, now, self.sched_done)}
-        for k, (wid, rid, t) in due.items():
-            job = self.sched_jobs.setdefault(k, {"wid": wid, "id": rid, "t": t, "last_send": None})
-            r = self.wearables.get(wid, {}).get("remind")
-            if r and r.get("slot") == k and r["status"] in ("played", "confirmed", "missed"):
-                self.sched_done.add(k)
-                changed = True
-                continue
-            busy = r and r.get("slot") == k and r["status"] in ("requested", "sent")
-            if not busy and (job["last_send"] is None or now - job["last_send"] >= sn_schedule.RETRY_S):
-                if self.remind(int(wid), rid, slot=k):
-                    job["last_send"] = now
-        for k, job in list(self.sched_jobs.items()):
-            if k in self.sched_done or k in due:
-                if k in self.sched_done:
-                    del self.sched_jobs[k]
-                continue
-            # The window closed and the wearable never played it.
-            del self.sched_jobs[k]
-            self.sched_done.add(k)
-            changed = True
-            self.reminder_alert(job["wid"], {"id": job["id"], "seq": None},
-                                f"scheduled for {time.strftime('%H:%M', time.localtime(job['t']))} "
-                                "could not be delivered", now)
-        if changed:
-            try:
-                sn_schedule.save_done(self.sched_done, now, self.sched_done_path)
-            except OSError as e:
-                self.event("bad", f"Cannot save the reminder schedule state: {e}")
-        for wid, w in self.wearables.items():
-            r = w.get("remind")
-            if r and r.get("status") == "played" and now - r.get("played", r["t"]) >= REMIND_CONFIRM_S:
-                r.update(status="missed", t=now)
-                self.reminder_alert(wid, r, f"not confirmed in {REMIND_CONFIRM_S // 60} min", now)
 
     def worn(self, wid, w, worn, now):
         """Touch state from a SIGHT. Anchors close their 1 s windows at different
@@ -729,22 +631,22 @@ class State:
             self.event("worn", f"Wearable {wid} worn again")
 
     def battery(self, wid, w, pct, mv, chg, now):
-        """Track the battery from SIGHT lines; log changes, not every report. The
-        log, like the page, gives bars or the threshold, not the rough percentage."""
+        """Track the battery from SIGHT lines; log changes, not every report."""
         prev = w.get("batt")
         w["batt"] = {"pct": pct, "mv": mv, "chg": chg, "wall": now}
         if prev is None or prev["chg"] != chg:
             if chg == "charging":
-                self.event("batt", f"Wearable {wid} charging")
+                self.event("batt", f"Wearable {wid} charging ({mv / 1000:.2f} V)")
             elif chg == "full":
-                self.event("batt", f"Wearable {wid} fully charged")
+                self.event("batt", f"Wearable {wid} fully charged ({mv / 1000:.2f} V)")
             elif chg == "fault":
                 self.event("bad", f"Wearable {wid} charger fault ({mv / 1000:.2f} V): check the battery and its temperature")
             elif prev is not None and chg == "discharging":
-                self.event("batt", f"Wearable {wid} unplugged ({bars(pct)} of 4 bars)")
+                self.event("batt", f"Wearable {wid} unplugged ({min(5, -(-pct // 20)) if pct > 0 else 0} of 5 bars)")
         if chg == "discharging" and pct <= self.low_batt_pct and not w.get("low_logged"):
             w["low_logged"] = True
-            self.event("bad", f"Wearable {wid} battery low: under {self.low_batt_pct} %")
+            bars = 0 if pct <= 0 else min(5, -(-pct // 20))  # same 5-bar scale as the page
+            self.event("bad", f"Wearable {wid} battery low: {bars} of 5 bars ({mv / 1000:.2f} V)")
         elif w.get("low_logged") and (chg != "discharging" or pct > self.low_batt_pct + 5):
             w["low_logged"] = False
 
@@ -789,11 +691,6 @@ class State:
         s["site"] = {"company": f"0x{company:04X}", "name": name} if company else None
         with self.lock:
             wids = set(self.wearables) | set(self.names["wearables"])
-        try:
-            s["schedule"] = sn_schedule.load(self.schedule)
-        except (OSError, ValueError) as e:
-            s["schedule"] = {}
-            s["schedule_error"] = str(e)
         try:
             s["contacts"] = sn_contacts.view(self.site_numbers, wids, self.contacts)
         except Exception as e:  # never break the page over the contacts file
@@ -844,14 +741,23 @@ def public_base(http_port=8080):
     return f"http://{ips[0] if ips else '127.0.0.1'}:{http_port}"
 
 
-def phone_setup_uri(base, token, company, site, wearers):
+def phone_setup_uri(base, token, company, site, wearers, ntfy_topic="",
+                    ntfy_server=NTFY_DEFAULT):
     """safenet://setup?u=<webhook URL>&c=<company hex>&s=<site>&w=<wid>:<name>,...
-    (the contract with the Android app). wearers: {wid: name}, in ID order."""
+    [&n=<ntfy topic>[&ns=<ntfy server>]] (the contract with the Android app).
+    wearers: {wid: name}, in ID order. n: the topic the phone pushes every alert
+    to itself (the Pi's NTFY_TOPIC); ns only when the server is not ntfy.sh."""
     enc = lambda x: quote(str(x), safe="")
     ws = ",".join(f"{int(wid)}:{enc(name)}"
                   for wid, name in sorted(wearers.items(), key=lambda kv: int(kv[0])))
-    return (f"safenet://setup?u={enc(base.rstrip('/') + '/phone/' + token)}"
-            f"&c={company:04X}&s={enc(site)}&w={ws}")
+    uri = (f"safenet://setup?u={enc(base.rstrip('/') + '/phone/' + token)}"
+           f"&c={company:04X}&s={enc(site)}&w={ws}")
+    if ntfy_topic:
+        uri += f"&n={enc(ntfy_topic)}"
+        server = (ntfy_server or NTFY_DEFAULT).rstrip("/")
+        if server != NTFY_DEFAULT:
+            uri += f"&ns={enc(server)}"
+    return uri
 
 
 def reader(state, log, auto_port):
@@ -941,9 +847,6 @@ def make_handler(state):
             if self.path in ("/wearer", "/wearer/calls"):
                 self.post_wearer()
                 return
-            if self.path == "/schedule":
-                self.post_schedule()
-                return
             if self.path.startswith("/setup/"):
                 self.post_setup()
                 return
@@ -963,7 +866,7 @@ def make_handler(state):
             """The relay phone app's webhook (android-app, AlertSender.json):
             {"type": "alert"|"cancel"|"test", "source": "phone", "wearable": 91,
              "kind": "FALL"|"SOS", "event_seq": 155, "rssi": -70, "battery_pct": 80,
-             "lat": .., "lon": .., "accuracy_m": ..}. For "cancel", kind is the
+             "lat": .., "lon": .., "accuracy_m": .., "loc_age_s": ..}. For "cancel", kind is the
             cancelled alert's and event_seq the green press's own. A wrong or
             missing token gets the same 404 as any unknown path."""
             try:
@@ -995,6 +898,8 @@ def make_handler(state):
                 if "lat" in d and "lon" in d:
                     extra.update(lat=float(d["lat"]), lon=float(d["lon"]),
                                  accuracy_m=int(d.get("accuracy_m", 0)))
+                    if "loc_age_s" in d:  # app 0.3+: how old the phone's fix is
+                        extra["loc_age_s"] = int(d["loc_age_s"])
             except (ValueError, KeyError, TypeError):
                 self.send_error(400)
                 return
@@ -1044,7 +949,9 @@ def make_handler(state):
             except OSError as e:
                 self.reply(500, f"cannot create the phone token: {e}")
                 return
-            uri = phone_setup_uri(public_base(state.http_port), tok, company, site, wearers)
+            ncfg = sn_alert.Config()  # NTFY_TOPIC / NTFY_SERVER, so the phone pushes too
+            uri = phone_setup_uri(public_base(state.http_port), tok, company, site, wearers,
+                                  ncfg.ntfy_topic, ncfg.ntfy_server)
             # A short-lived key for the plain http page that links to uri, for
             # phone cameras that only show a safenet:// link as text. On the
             # LAN address: the tunnel only passes ^/phone/.
@@ -1173,37 +1080,6 @@ def make_handler(state):
                 return
             self.reply(204)
 
-        def post_schedule(self):
-            """/schedule {"id": 91, "pin": "...", "items": [{"at": "08:00", "id": 1}]}:
-            replaces the resident's reminder times; only with the setup PIN."""
-            try:
-                n = int(self.headers.get("Content-Length", 0))
-                if not 0 < n <= 4096:
-                    raise ValueError("bad length")
-                d = json.loads(self.rfile.read(n))
-                wid = int(d["id"])
-                if not 64 <= wid <= 254:
-                    raise ValueError("bad wearable id")
-            except (ValueError, KeyError, TypeError):
-                self.reply(400, "bad request")
-                return
-            why = state.pin_ok(d.get("pin"))
-            if why:
-                self.reply(429 if "try again" in why else 409 if "no setup PIN" in why else 403, why)
-                return
-            try:
-                items = sn_schedule.set_wearable(wid, d.get("items") or [], state.schedule)
-            except ValueError as e:
-                self.reply(400, str(e))
-                return
-            except OSError as e:
-                self.reply(500, f"cannot save: {e}")
-                return
-            with state.lock:
-                state.event("root", f"Wearable {wid}'s reminder times: "
-                            + (", ".join(f"{x['at']} {REMIND_IDS[x['id']]}" for x in items) or "none"))
-            self.reply(204)
-
         def post_room(self):
             """{"mac": "00:70:07:ad:7a:20", "name": "kitchen"}; an empty name clears it."""
             try:
@@ -1323,16 +1199,6 @@ def main():
         state.setup = sn_setup.Setup(on_done=set_up, taken=state.ids_in_use)
         state.setup.start()
     threading.Thread(target=reader, args=(state, log, not args.port), daemon=True).start()
-
-    def remind_ticker():
-        while True:
-            time.sleep(5)
-            try:
-                with state.lock:
-                    state.remind_tick(time.time())
-            except Exception as e:  # never stop the schedule over one bad tick
-                print(f"remind_tick: {e!r}", flush=True)
-    threading.Thread(target=remind_ticker, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", args.http), make_handler(state))
 
     print(f"Root console: {port}")

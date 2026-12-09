@@ -147,11 +147,12 @@ def call_status(cfg, sid):
     return twilio(cfg, f"Calls/{sid}.json")["status"]
 
 
-def push(cfg, title, message, urgent=True):
+def push(cfg, title, message, urgent=True, click=None):
+    """click: what tapping the push opens (default: the dashboard, SN_DASH_URL)."""
     headers = {"Title": title, "Priority": "urgent" if urgent else "default",
                "Tags": "rotating_light" if urgent else "warning"}
-    if cfg.dash_url:
-        headers["Click"] = cfg.dash_url
+    if click or cfg.dash_url:
+        headers["Click"] = click or cfg.dash_url
     req = urllib.request.Request(f"{cfg.ntfy_server}/{cfg.ntfy_topic}",
                                  data=message.encode("utf-8"), headers=headers)
     with urllib.request.urlopen(req, timeout=10):
@@ -159,6 +160,24 @@ def push(cfg, title, message, urgent=True):
 
 
 # ---- Alerter -----------------------------------------------------------------
+
+def map_link(a):
+    """Google Maps link to the relay phone's GPS fix in alert view a, or None."""
+    if a.get("lat") is None or a.get("lon") is None:
+        return None
+    return f"https://maps.google.com/?q={a['lat']:.6f},{a['lon']:.6f}"
+
+
+def push_text(a):
+    """The push: the call text, plus the phone's location when it sent one."""
+    text = alert_text(a)
+    link = map_link(a)
+    if link:
+        acc = f" ±{a['accuracy_m']} m" if a.get("accuracy_m") else ""
+        age = a.get("loc_age_s")
+        old = f", {age // 60} min old" if age is not None and age >= 60 else ""
+        text += f" Phone location: {link} ({acc.strip() or 'accuracy unknown'}{old})."
+    return text
 
 def alert_text(a, no_voice=False):
     """What the phone call says. a: Alerter view of the alert. no_voice: the root
@@ -240,11 +259,10 @@ class Alerter:
             self.log("call", f"Alert #{n} acknowledged before any call")
             return
 
-        text = alert_text(a)
         if cfg.ntfy_topic:
             title = "SafeNet: SOS" if a["kind"] == "SOS" else "SafeNet: possible fall"
             try:
-                push(cfg, title, text)
+                push(cfg, title, push_text(a), click=map_link(a))
                 self.log("call", f"Alert #{n}: push sent")
             except Exception as e:
                 self.log("bad", f"Alert #{n}: push failed: {e}")

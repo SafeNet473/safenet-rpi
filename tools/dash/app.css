@@ -229,8 +229,14 @@ h2 {
 .facts dd.alert { color: var(--alert); }
 .facts dd.mutedv { color: var(--muted); font-weight: 500; }
 .batt { display: inline-flex; align-items: center; gap: 6px; }
-.batt svg { width: 28px; height: 28px; margin: -6px 0; flex: none; fill: currentColor; stroke: none; }  /* filled icons, not the line style above */
+/* 5-bar gauge (see battBars in app.js) */
+.batt i { position: relative; display: inline-flex; gap: 1.5px; padding: 1.5px; width: auto; height: 12px;
+          border: 1.6px solid currentColor; border-radius: 3px; box-sizing: border-box; }
+.batt i::after { content: ""; position: absolute; right: -4px; top: 3px; width: 2px; height: 4px; background: currentColor; border-radius: 0 1px 1px 0; }
+.batt i b { display: block; width: 4px; height: 100%; border-radius: 1px; background: currentColor; opacity: .18; }
+.batt i b.on { opacity: 1; }
 .batt.chg { color: var(--ok); }
+.batt em { font-style: normal; font-weight: 800; margin-left: -3px; }
 .card-note { font-size: 14px; color: var(--muted); margin-top: -6px; }
 .card-note.okv { color: var(--ok); }
 .card-note.warnv { color: var(--warn); }
@@ -297,7 +303,7 @@ h2 {
 .status-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .call-state { font-size: 15px; color: var(--muted); margin-top: 12px; }
 .call-state b { color: var(--text); }
-.remind-btns { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+.remind-btns { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 .remind-btns .btn { flex-direction: column; min-height: 76px; gap: 4px; padding: 10px; text-align: center; line-height: 1.2; }
 .remind-btns .btn small { font-weight: 500; color: var(--muted); font-size: 12px; }
 .remind-state { margin-top: 12px; font-size: 15px; display: flex; align-items: center; gap: 10px; min-height: 24px; }
@@ -445,5 +451,3 @@ h2 {
 .msg:empty { display: none; }
 .table-wrap + .hint { margin-top: 10px; }
 #view-system .cols { margin-top: 32px; }
-#dslots .slot { align-items: end; }
-#dslots .slot .field { flex: 1; }

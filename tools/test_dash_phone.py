@@ -123,6 +123,38 @@ check("/state ok", len(s["alerts"]) == 6)
 page = urllib.request.urlopen(base + "/app.js").read().decode()
 check("page has phoneWhere", "phoneWhere" in page and "cancelled by the wearer" in page)
 
+# --- HANDOFF 2026-12-06: the phone's fix reaches the Pi's push (map link + Click)
+check("loc_age_s accepted", phone("alert", 97, 8, "FALL", lat=42.29, lon=-83.71, accuracy_m=9,
+                                  loc_age_s=150) == 204)
+n97 = next(x["n"] for x in st.alerts if x["w"] == "97")
+v = st.alert_view(n97)
+check("alert_view passes the phone's fix", v["lat"] == 42.29 and v["lon"] == -83.71
+      and v["accuracy_m"] == 9 and v["loc_age_s"] == 150 and v["away"])
+check("alert_view without a fix has no lat", "lat" not in st.alert_view(1) or st.alerts[0].get("lat") is not None)
+link = sn_alert.map_link(v)
+check("map link", link == "https://maps.google.com/?q=42.290000,-83.710000")
+txt = sn_alert.push_text(v)
+check("push text has the link, accuracy and age", link in txt and "±9 m" in txt and "2 min old" in txt)
+check("no fix: plain call text", sn_alert.push_text({**v, "lat": None, "lon": None}) == sn_alert.alert_text(v))
+
+got = {}
+class FakeResp:
+    def __enter__(self): return self
+    def __exit__(self, *e): return False
+def fake_urlopen(req, timeout=None):
+    got["url"], got["headers"], got["data"] = req.full_url, dict(req.header_items()), req.data
+    return FakeResp()
+real = sn_alert.urllib.request.urlopen
+sn_alert.urllib.request.urlopen = fake_urlopen
+try:
+    cfg = sn_alert.Config({"NTFY_TOPIC": "g17", "SN_DASH_URL": "http://pi:8080"})
+    sn_alert.push(cfg, "SafeNet: possible fall", txt, click=link)
+    check("push Click = map link", got["headers"].get("Click") == link and got["url"] == "https://ntfy.sh/g17")
+    sn_alert.push(cfg, "SafeNet: possible fall", "x")
+    check("push without a fix still links the dashboard", got["headers"].get("Click") == "http://pi:8080")
+finally:
+    sn_alert.urllib.request.urlopen = real
+
 # --- missing token file turns the path off
 os.remove(os.path.join(T, "tok"))
 check("no token file -> 404", phone("test", 91, 1, "FALL") == 404)
