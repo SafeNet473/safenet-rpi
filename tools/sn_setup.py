@@ -93,8 +93,7 @@ class Setup:
             return None
         if not reg.company:
             return None
-        return {"company": f"0x{reg.company:04X}", "name": reg.name,
-                "bench": reg.company == sp.BENCH_COMPANY, "boards": len(reg.devices)}
+        return {"company": f"0x{reg.company:04X}", "name": reg.name, "boards": len(reg.devices)}
 
     def create_site(self, name):
         """First run: a random company ID for this site. False if one exists."""
@@ -105,6 +104,17 @@ class Setup:
                           "init", "--name", name[:60]])
         self.recheck_all()
         return rc == 0
+
+    def rename_site(self, name):
+        """The site's name, as the page and the phone app show it. False before
+        the site exists (create it instead)."""
+        with self.lock:
+            reg = self.registry()
+            if not reg.company:
+                return False
+            reg.name = name[:60]
+            reg.save()
+        return True
 
     # ------------------------------------------------------------------ watching
     def start(self):
@@ -225,8 +235,42 @@ class Setup:
             return set()
 
     # ------------------------------------------------------------------ setting up
-    def start_setup(self, port, name="", move=False):
-        """Returns "" when started, else why not."""
+    def id_conflict(self, info, want):
+        """Why giving this board ID want needs the user's OK ("" if it doesn't),
+        or raises ValueError if it can't have that ID at all."""
+        role = info.get("role")
+        ids = sp.ANCHOR_IDS if role == "anchor" else sp.WEARABLE_IDS
+        if want not in ids:
+            raise ValueError(f"a {role} ID is {ids.start} to {ids.stop - 1}")
+        reg = self.registry()
+        uid = info.get("uid")
+        for d in reg.devices:
+            if d["kind"] == "nrf" and d["role"] == role and d["id"] == want and d["uid"] != uid:
+                return (f"{role.capitalize()} {want} is already given to another {role} set up on "
+                        f"this hub. Setting this one up as {want} takes the ID from that one.")
+        own = _int(info.get("id")) == want and sp.company_of(info) == reg.company
+        if want in self._taken(info) and not own:
+            return (f"The hub has heard a {role} {want} recently. If that was this board before "
+                    f"a reset, go ahead; if it is another board, the two will be mixed up.")
+        return ""
+
+    def start_setup(self, port, name="", move=False, want_id=None, force=False):
+        """Returns "" when started, else why not. want_id: the ID the user chose
+        (None = the one the card offers). A reply starting "confirm: " needs
+        the user's OK: call again with force=True."""
+        with self.lock:
+            b = self.boards.get(port)
+            info, offered = (b.get("info"), b.get("new_id")) if b else (None, None)
+        if want_id is not None and want_id != offered and info:
+            # Outside the lock: the dashboard's taken() takes its own.
+            try:
+                why = self.id_conflict(info, want_id)
+            except ValueError as e:
+                return str(e)
+            if why and not force:
+                return "confirm: " + why
+        else:
+            want_id = None
         with self.lock:
             b = self.boards.get(port)
             if b is None:
@@ -237,14 +281,76 @@ class Setup:
                 return f"it is {b['state']}"
             if not b.get("info"):
                 return "check it again first"
+            if b["info"] is not info:
+                return "it changed while you were choosing: look at it again"
             if not self.site():
                 return "create the site first"
             b.update(state="working", steps=[], msg="")
-            info = b["info"]
-        threading.Thread(target=self._run, args=(port, info, name.strip()[:40]), daemon=True).start()
+        threading.Thread(target=self._run, args=(port, info, name.strip()[:40], want_id),
+                         daemon=True).start()
         return ""
 
-    def _run(self, port, info, name):
+    def factory_reset(self, port):
+        """SN ERASE: the board forgets its ID, site and voice key (an anchor's
+        ESP32 too) and goes back to its firmware's defaults; the hub forgets
+        it. Returns "" when started, else why not."""
+        with self.lock:
+            b = self.boards.get(port)
+            if b is None:
+                return "that board is gone"
+            if b["state"] in ("working", "checking"):
+                return f"it is {b['state']}"
+            info = b.get("info")
+            if not info or info.get("role") not in ROLES:
+                return "only an anchor or a wearable that answers can be reset here"
+            b.update(state="working", steps=[], msg="", resetting=True)
+        threading.Thread(target=self._reset, args=(port, info), daemon=True).start()
+        return ""
+
+    def _reset(self, port, info):
+        def step(text):
+            with self.lock:
+                b = self.boards.get(port)
+                if b is not None:
+                    b["steps"].append(text.strip())
+        role = info.get("role")
+        step(f"Erasing its settings{' (and its ESP32)' if role == 'anchor' else ''}")
+        try:
+            dev, _ = sp.open_any(port, "nrf")
+            if not dev:
+                raise RuntimeError("lost the board")
+            try:
+                reply = dev.command("SN ERASE", 5.0)
+            finally:
+                dev.close()
+            if reply and not reply.startswith("SN-OK"):
+                raise RuntimeError(f"the board refused: {reply}")
+            new = sp.wait_back(port, "nrf")
+            if not new:
+                raise RuntimeError("the board did not come back after erasing")
+            if new.get("prov") == "1":
+                raise RuntimeError(f"it still reports company {new.get('company')} id {new.get('id')}")
+            with self.lock:
+                reg = self.registry()
+                n = len(reg.devices)
+                reg.devices = [d for d in reg.devices
+                               if not (d["kind"] == "nrf" and d["uid"] == info.get("uid"))]
+                if len(reg.devices) != n:
+                    reg.save()
+        except Exception as e:
+            step(f"error: {e}")
+            with self.lock:
+                b = self.boards.get(port)
+                last = b["steps"][-1] if b and b["steps"] else "reset failed"
+            self._set(port, state="failed", msg=last, resetting=False)
+            return
+        step(f"Done: it is back to factory settings ({role} {new.get('id')}, not set up)")
+        out = self._classify(new)
+        if out.get("role") == "anchor" and out["state"] not in ("failed", "unsupported"):
+            out["esp"] = self._esp(port, sp.esp_status, 3.0)
+        self._set(port, **out, resetting=False, node=node_id(port))
+
+    def _run(self, port, info, name, want_id=None):
         def step(text):
             with self.lock:
                 b = self.boards.get(port)
@@ -252,7 +358,14 @@ class Setup:
                     b["steps"].append(text.strip())
         try:
             reg = self.registry()
-            role, dev_id, key_hex, cmd = sp.plan_nrf(info, reg, self.keys, taken=self._taken(info))
+            role, dev_id, key_hex, cmd = sp.plan_nrf(info, reg, self.keys, taken=self._taken(info),
+                                                     want_id=want_id)
+            if want_id is not None:
+                # The user chose it (and OK'd taking it): another board of this
+                # hub that had it gives it up when this one is recorded.
+                reg.devices = [d for d in reg.devices if not (
+                    d["kind"] == "nrf" and d["role"] == role and d["id"] == dev_id
+                    and d["uid"] != info.get("uid"))]
             step(f"Giving it {role} ID {dev_id} and company 0x{reg.company:04X}"
                  + (", with a new voice key" if role == "wearable" and not self.keys.get(dev_id) else ""))
             ok = sp.apply_identity(port, "nrf", info, reg, self.keys, role, dev_id, key_hex, cmd,

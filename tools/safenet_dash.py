@@ -84,6 +84,13 @@ webhook URL with the phone token (created if missing), the site's company ID
 and name (~/.safenet/provisioning.json) and the wearers. The webhook's base is
 $SN_PUBLIC_URL (the Cloudflare tunnel's https://safenet.<domain>), else
 http://<this machine's LAN IP>:<http port>. Same PIN lockout as the numbers.
+The QR is a snapshot, so the app also asks GET /phone/<token>/wearers (the
+tunnel passes it) for the current list: {"company", "site", "wearers": [{"id",
+"name"}]}, wearables heard, named or set up here. Wrong token: 404.
+
+Setup cards: the user can choose the board's number ("id" in /setup/start;
+an ID another board has gets 412 and needs "force"), and Factory reset
+(/setup/reset) sends SN ERASE and drops the board from the registry.
 
 Everything the root prints is also saved to logs/raw/walk_<date>.log with
 the PC's wall-clock time, for the write-up.
@@ -413,6 +420,20 @@ class State:
                 "disconnects": 0, "last_reason": None,
             }
         return a
+
+    def phone_wearers(self):
+        """{wid: name} for the relay phone (QR and /phone/<token>/wearers):
+        wearables heard, named, or set up on this hub."""
+        regd = set()
+        try:
+            with open(self.registry_path) as f:
+                regd = {str(x["id"]) for x in json.load(f).get("devices", [])
+                        if x.get("kind") == "nrf" and x.get("role") == "wearable"}
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        with self.lock:
+            ids = {k for k in self.wearables if k.isdigit()} | set(self.names["wearables"]) | regd
+            return {w: self.names["wearables"].get(w) or f"Wearable {w}" for w in ids}
 
     def ids_in_use(self, role):
         """IDs of the anchors (HELLO, inventory) or wearables this page knows,
@@ -848,6 +869,17 @@ def public_base(http_port=8080):
     return f"http://{ips[0] if ips else '127.0.0.1'}:{http_port}"
 
 
+def phone_token_ok(given, path=None):
+    """The relay phone's token, checked in constant time. No token file (or a
+    short one) turns the /phone/ paths off."""
+    try:
+        with open(path or PHONE_TOKEN_PATH) as f:
+            token = f.read().strip()
+    except OSError:
+        return False
+    return len(token) >= 16 and hmac.compare_digest(given.encode(), token.encode())
+
+
 def phone_setup_uri(base, token, company, site, wearers, ntfy_topic="",
                     ntfy_server=NTFY_DEFAULT):
     """safenet://setup?u=<webhook URL>&c=<company hex>&s=<site>&w=<wid>:<name>,...
@@ -979,13 +1011,7 @@ def make_handler(state):
              "lat": .., "lon": .., "accuracy_m": .., "loc_age_s": ..}. For "cancel", kind is the
             cancelled alert's and event_seq the green press's own. A wrong or
             missing token gets the same 404 as any unknown path."""
-            try:
-                with open(PHONE_TOKEN_PATH) as f:
-                    token = f.read().strip()
-            except OSError:
-                token = ""
-            given = self.path[len("/phone/"):].split("?", 1)[0]
-            if len(token) < 16 or not hmac.compare_digest(given.encode(), token.encode()):
+            if not phone_token_ok(self.path[len("/phone/"):].split("?", 1)[0]):
                 self.send_error(404)
                 return
             try:
@@ -1040,6 +1066,24 @@ def make_handler(state):
                 ok = state.remind(wid, rid)
             self.reply(204 if ok else 503, "" if ok else "root not connected")
 
+        def get_phone_wearers(self, path):
+            """GET /phone/<token>/wearers: the relay app keeps its list of
+            wearables in step with the hub (the QR is a snapshot). Through the
+            tunnel like the webhook; a wrong token gets a 404.
+            {"company": "FFFE", "site": "...", "wearers": [{"id": 91, "name": "Alice"}]}"""
+            if not phone_token_ok(path[len("/phone/"):-len("/wearers")]):
+                self.send_error(404)
+                return
+            company, site = load_site(state.registry_path)
+            if not company:
+                self.send_error(404)
+                return
+            ws = state.phone_wearers()
+            body = {"company": f"{company:04X}", "site": site,
+                    "wearers": [{"id": int(w), "name": n} for w, n in
+                                sorted(ws.items(), key=lambda kv: int(kv[0]))]}
+            self.send_body(json.dumps(body).encode(), "application/json")
+
         def get_phone_qr(self):
             """/setup/phone-qr?pin=<setup PIN> -> {"uri": "safenet://setup?..."}."""
             pin = (parse_qs(urlsplit(self.path).query).get("pin") or [""])[0]
@@ -1051,9 +1095,7 @@ def make_handler(state):
             if not company:
                 self.reply(409, "this hub has no site yet: create it under Setup first")
                 return
-            with state.lock:
-                ids = {k for k in state.wearables if k.isdigit()} | set(state.names["wearables"])
-                wearers = {w: state.names["wearables"].get(w) or f"Wearable {w}" for w in ids}
+            wearers = state.phone_wearers()
             try:
                 tok = phone_token()
             except OSError as e:
@@ -1098,8 +1140,11 @@ def make_handler(state):
             self.wfile.write(body)
 
         def post_setup(self):
-            """Guided setup: /setup/start {"port", "name", "move"}, /setup/retry
-            {"port"}, /setup/site {"name"}. 409 with the reason as text when refused."""
+            """Guided setup: /setup/start {"port", "name", "move", "id", "force"},
+            /setup/retry {"port"}, /setup/reset {"port"} (factory reset),
+            /setup/site {"name", "rename"}. 409 with the reason as text when
+            refused; 412 when the chosen ID needs the user's OK (send again
+            with "force": true)."""
             st = state.setup
             if not st or not st.ok:
                 self.send_error(404)
@@ -1111,15 +1156,26 @@ def make_handler(state):
                 d = json.loads(self.rfile.read(n) or b"{}")
                 what = self.path[len("/setup/"):]
                 if what == "start":
-                    why = st.start_setup(str(d["port"]), str(d.get("name", "")), bool(d.get("move")))
+                    want = d.get("id")
+                    want = None if want in (None, "") else int(want)
+                    why = st.start_setup(str(d["port"]), str(d.get("name", "")), bool(d.get("move")),
+                                         want_id=want, force=bool(d.get("force")))
                 elif what == "retry":
                     st.retry(str(d["port"]))
                     why = ""
+                elif what == "reset":
+                    why = st.factory_reset(str(d["port"]))
+                    if not why:
+                        with state.lock:
+                            state.event("msg", f"Factory reset of the board on {d['port']}")
                 elif what == "site":
                     name = str(d.get("name", "")).strip()
                     if not name:
                         raise ValueError("no name")
-                    why = "" if st.create_site(name) else "this hub already has a site"
+                    if d.get("rename"):
+                        why = "" if st.rename_site(name) else "this hub has no site yet"
+                    else:
+                        why = "" if st.create_site(name) else "this hub already has a site"
                 else:
                     self.send_error(404)
                     return
@@ -1127,8 +1183,9 @@ def make_handler(state):
                 self.send_error(400)
                 return
             if why:
-                body = why.encode()
-                self.send_response(409)
+                confirm = why.startswith("confirm: ")
+                body = why[len("confirm: "):].encode() if confirm else why.encode()
+                self.send_response(412 if confirm else 409)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -1248,6 +1305,9 @@ def make_handler(state):
                 return
             if path == "/setup/phone-qr":
                 self.get_phone_qr()
+                return
+            if path.startswith("/phone/") and path.endswith("/wearers"):
+                self.get_phone_wearers(path)
                 return
             if path == "/setup/phone":
                 self.get_phone_page()

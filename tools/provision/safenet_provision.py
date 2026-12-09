@@ -583,19 +583,26 @@ def is_set_up(info: dict, reg: Registry, keys: Keys) -> bool:
     return info.get("role") != "wearable" or (info.get("key") == "1" and bool(keys.get(known["id"])))
 
 
-def plan_nrf(info: dict, reg: Registry, keys: Keys, new_key: bool = True, taken=()):
+def plan_nrf(info: dict, reg: Registry, keys: Keys, new_key: bool = True, taken=(),
+             want_id=None):
     """The ID, voice key and SN SET line for an anchor or wearable nRF that
     answered SN?. Asks nothing. Returns (role, dev_id, key_hex, cmd); with
     new_key=False a new wearable's key is left out (key_hex None), to show
-    the plan before running it. taken: see Registry.pick_id."""
+    the plan before running it. taken: see Registry.pick_id. want_id: an ID
+    the user chose (the caller has checked it), instead of the planned one."""
     role = info["role"]
     known = reg.find(info.get("uid", "?"), "nrf")
     prov = info.get("prov") == "1" and company_of(info) == reg.company
-    dev_id = known["id"] if known else reg.pick_id(role, int(info.get("id", 0)), prov, taken)
+    if want_id is not None:
+        dev_id = want_id
+    else:
+        dev_id = known["id"] if known else reg.pick_id(role, int(info.get("id", 0)), prov, taken)
     cmd = f"SN SET company=0x{reg.company:04X} id={dev_id}"
     key_hex = None
     if role == "wearable":
-        key_hex = keys.get(dev_id) if known else None
+        # A key only for the same board under the same ID: a new ID (or an ID
+        # taken from another board) gets a fresh one.
+        key_hex = keys.get(dev_id) if known and known["id"] == dev_id else None
         if not key_hex and new_key:
             key_hex = secrets.token_hex(16)
         cmd += f" key={key_hex}"

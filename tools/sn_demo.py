@@ -58,7 +58,7 @@ class FakeSetup:
 
     def site(self):
         company, name = dash.load_site(os.environ["SN_REGISTRY"])
-        return {"company": f"0x{company:04X}", "name": name, "bench": company == 0xFFFE, "boards": 9}
+        return {"company": f"0x{company:04X}", "name": name, "boards": 9}
 
     def snapshot(self):
         return {"ok": True, "site": self.site(), "boards": [self.board] if self.board else []}
@@ -69,17 +69,43 @@ class FakeSetup:
             "fw": "1.4.0", "role": "wearable", "new_id": 96, "state": "ready", "since": time.time(),
             "msg": "", "steps": []}
 
-    def start_setup(self, port, name, move):
+    def start_setup(self, port, name, move, want_id=None, force=False):
         b = self.board
         if not b:
             return "that board is gone"
-        b.update(state="working", steps=["Giving it wearable ID 96 and company 0xFFFE", "Making its voice key"])
+        wid = want_id or b["new_id"]
+        if wid in WEAR and not force:
+            return (f"confirm: The hub has heard a wearable {wid} recently. If that was this board "
+                    "before a reset, go ahead; if it is another board, the two will be mixed up.")
+        b.update(state="working", new_id=wid,
+                 steps=[f"Giving it wearable ID {wid} and company 0xFFFE", "Making its voice key"])
 
         def finish():
             time.sleep(3)
-            b.update(state="done", steps=b["steps"] + ["It restarted and reports ID 96: done"])
+            b.update(state="done", steps=b["steps"] + [f"It restarted and reports ID {wid}: done"])
         threading.Thread(target=finish, daemon=True).start()
         return ""
+
+    def factory_reset(self, port):
+        b = self.board
+        if not b:
+            return "that board is gone"
+        b.update(state="working", resetting=True, steps=["Erasing its settings"])
+
+        def finish():
+            time.sleep(3)
+            b.update(state="ready", resetting=False, id=64, new_id=96,
+                     steps=b["steps"] + ["Done: it is back to factory settings (wearable 64, not set up)"])
+        threading.Thread(target=finish, daemon=True).start()
+        return ""
+
+    def rename_site(self, name):
+        with open(os.environ["SN_REGISTRY"]) as f:
+            d = json.load(f)
+        d["name"] = name
+        with open(os.environ["SN_REGISTRY"], "w") as f:
+            json.dump(d, f)
+        return True
 
     def retry(self, port):
         pass
@@ -215,6 +241,7 @@ def main():
                     help="state to reach a few seconds after start (for screenshots)")
     ap.add_argument("--not-worn-s", type=float, default=15, help="NOT WORN after this long off the skin")
     ap.add_argument("--no-input", action="store_true", help="don't read commands from stdin")
+    ap.add_argument("--board", action="store_true", help="start with a new wearable plugged in")
     args = ap.parse_args()
 
     setup_files()
@@ -226,6 +253,8 @@ def main():
     state.site_numbers = ["+17345550199"]
     setup = FakeSetup()
     state.setup = setup
+    if args.board:
+        setup.toggle()
     log = open(os.path.join(TMP, "root.log"), "a")
     threading.Thread(target=dash.reader, args=(state, log, False), daemon=True).start()
     time.sleep(0.5)  # let the reader open the pty first

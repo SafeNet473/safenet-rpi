@@ -447,3 +447,4 @@ h2 {
 #view-system .cols { margin-top: 32px; }
 #dslots .slot { align-items: end; }
 #dslots .slot .field { flex: 1; }
+.sitebox #siterename { margin-left: auto; }

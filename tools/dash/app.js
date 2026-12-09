@@ -490,11 +490,12 @@ function updateDrawer(s) {
 }
 
 /* ------------------------------------------------------------ setup view */
-let setupTyping = false, snames = {};
+let setupTyping = false, snames = {}, sids = {};
+const ID_RANGE = {anchor: [1, 63], wearable: [64, 254]};
 function stitle(b) {
   const r = b.role ? b.role[0].toUpperCase() + b.role.slice(1) : 'Board';
   return {checking: 'Checking a new board…', ready: `New ${b.role || 'board'} ready to set up`, other: `${r} from another site`,
-    already: `${r} ${b.new_id} is already set up`, working: `Setting up ${b.role} ${b.new_id ?? ''}…`,
+    already: `${r} ${b.new_id} is already set up`, working: b.resetting ? `Factory resetting ${b.role || 'board'}…` : `Setting up ${b.role} ${b.new_id ?? ''}…`,
     done: `${r} ${b.new_id} is set up ✓`, failed: 'Setup failed', no_reply: 'Board needs new firmware',
     busy: 'Board in use', unsupported: 'Not set up here'}[b.state] || b.state;
 }
@@ -502,7 +503,8 @@ function sbody(b, site) {
   const id = b.new_id; let h = '';
   if (b.state === 'ready' || b.state === 'other') {
     if (!site) return '<div class="muted">Name this hub first.</div>';
-    h += `<div>It will become <b>${esc(b.role)} ${esc(id)}</b> on this hub.</div>`;
+    const [lo, hi] = ID_RANGE[b.role] || [1, 254];
+    h += `<label class="field"><span>${esc(b.role === 'wearable' ? 'Wearable' : 'Anchor')} number (${lo} to ${hi})</span><input type="number" min="${lo}" max="${hi}" data-sid="${esc(b.port)}" value="${esc(sids[b.port] ?? id)}"></label>`;
     if (b.role === 'wearable') h += `<label class="field"><span>Who will wear it? (optional)</span><input data-sname="${esc(b.port)}" value="${esc(snames[b.port] || '')}"></label>`;
     if (b.state === 'other') h += `<div class="muted">${esc(b.msg)}. Setting it up here moves it to this hub.</div>`;
     h += `<button class="btn primary block" data-sgo="${esc(b.port)}" data-move="${b.state === 'other' ? 1 : 0}">${b.state === 'other' ? 'Move it here and set up' : 'Set up'}</button>`;
@@ -513,6 +515,8 @@ function sbody(b, site) {
   else if (b.state === 'failed') h += `<div class="msg err">${esc(b.msg)}</div><button class="btn" data-sretry="${esc(b.port)}">Try again</button>`;
   else if (b.state === 'no_reply') h += '<div class="muted">It doesn\'t answer: its firmware is older than guided setup. Flash the current SafeNet image, then plug it in again.</div>';
   else if (b.msg) h += `<div class="muted">${esc(b.msg)}</div>`;
+  if (b.role && b.state !== 'working' && b.state !== 'checking' && b.state !== 'unsupported' && b.state !== 'no_reply' && b.state !== 'busy')
+    h += `<button class="btn danger" data-sreset="${esc(b.port)}" data-srole="${esc(b.role)}" data-sid0="${esc(b.id ?? '')}">Factory reset</button>`;
   if (b.esp && b.esp.text && b.state !== 'working') h += `<div class="esp ${b.esp.state === 'ok' && b.esp.mesh ? 'okv' : ''}">ESP32: ${esc(b.esp.text.replace(/^its ESP32 /, ''))}</div>`;
   if (b.steps && b.steps.length) h += '<ol>' + b.steps.map(x => `<li>${esc(x)}</li>`).join('') + '</ol>';
   return h;
@@ -525,7 +529,8 @@ function renderSetup(s) {
   if (site && site.name !== undefined && (site.company || site.name)) {
     sc = `<div class="panel sitebox"><div class="avatar" aria-hidden="true">${esc(initials(site.name || 'Hub'))}</div>
       <div><div class="big">${esc(site.name || 'Unnamed site')}</div>
-      <div class="sub muted">Company ID ${esc(site.company)}${site.bench ? ' (team bench)' : ''}${site.boards !== undefined ? ` · ${site.boards} board${site.boards === 1 ? '' : 's'} set up` : ''}</div></div></div>`;
+      <div class="sub muted">Company ID ${esc(site.company)}${site.boards !== undefined ? ` · ${site.boards} board${site.boards === 1 ? '' : 's'} set up` : ''}</div></div>
+      ${st.ok ? '<button class="btn ghost" id="siterename">Rename</button>' : ''}</div>`;
   } else if (st.ok) {
     sc = `<div class="panel"><p>Boards set up here get this hub's own ID, so they never talk to another home's.</p>
       <div class="row-form"><label class="field"><span>Name this hub</span><input id="sitename" placeholder="e.g. Maple House"></label>
@@ -538,26 +543,49 @@ function renderSetup(s) {
     return `<div class="panel board ${cls}"><div class="meta">${esc(b.port)}${b.board ? ' · ' + esc(b.board) : ''}${b.fw ? ' · fw ' + esc(b.fw) : ''}</div>
       <div class="btitle">${b.state === 'working' || b.state === 'checking' ? '<span class="spinner"></span>' : ''}${esc(stitle(b))}</div>${sbody(b, site)}</div>`;
   }).join('') : `<div class="empty"><strong>No new boards plugged in</strong>${st.ok ? 'Waiting for a USB connection.' : 'Guided setup is off.'}</div>`;
-  document.querySelectorAll('#view-setup [data-sname], #sitename').forEach(i => {
+  document.querySelectorAll('#view-setup [data-sname], #view-setup [data-sid], #sitename').forEach(i => {
     i.onfocus = () => setupTyping = true;
     if (i.dataset.sname) i.oninput = () => snames[i.dataset.sname] = i.value;
+    if (i.dataset.sid) i.oninput = () => sids[i.dataset.sid] = i.value;
     i.onblur = () => setTimeout(() => setupTyping = false, 300);
   });
   renderRooms(s);
 }
 async function spost(path, body) {
   try {
-    const r = await post(path, body);
-    if (!r.ok) alert((await r.text()) || 'Error ' + r.status);
+    let r = await post(path, body);
+    // 412: the chosen ID is held by another board; go ahead only if the user says so.
+    if (r.status === 412 && confirm((await r.text()) + '\n\nSet it up with this number anyway?'))
+      r = await post(path, {...body, force: true});
+    if (!r.ok && r.status !== 412) alert((await r.text()) || 'Error ' + r.status);
   } catch (e) { alert('Dashboard not reachable'); }
   setupTyping = false; tick();
 }
 $('view-setup').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
   if (b.id === 'sitego') { const n = $('sitename').value.trim(); if (n) { b.disabled = true; spost('setup/site', {name: n}); } return; }
+  if (b.id === 'siterename') {
+    const cur = ((S && (S.setup || {}).site) || (S && S.site) || {}).name || '';
+    const n = prompt('Name this hub (shown at the top of the page and in the phone app):', cur);
+    if (n && n.trim() && n.trim() !== cur) spost('setup/site', {name: n.trim(), rename: true});
+    return;
+  }
   if (b.dataset.sgo) {
-    const i = document.querySelector(`[data-sname="${CSS.escape(b.dataset.sgo)}"]`); b.disabled = true;
-    spost('setup/start', {port: b.dataset.sgo, name: i ? i.value.trim() : '', move: b.dataset.move === '1'}); return;
+    const port = b.dataset.sgo;
+    const i = document.querySelector(`[data-sname="${CSS.escape(port)}"]`);
+    const n = document.querySelector(`[data-sid="${CSS.escape(port)}"]`);
+    const want = n ? n.value.trim() : '';
+    if (want && !/^\d+$/.test(want)) { alert('The number must be a whole number.'); return; }
+    b.disabled = true;
+    spost('setup/start', {port, name: i ? i.value.trim() : '', move: b.dataset.move === '1', id: want === '' ? null : +want})
+      .then(() => { delete sids[port]; delete snames[port]; }); return;
+  }
+  if (b.dataset.sreset) {
+    const what = b.dataset.srole === 'anchor' ? 'anchor' : 'wearable';
+    if (!confirm(`Factory reset this ${what}${b.dataset.sid0 ? ' (now ' + what + ' ' + b.dataset.sid0 + ')' : ''}?\n\n`
+      + `It forgets its number and this hub${what === 'anchor' ? ', and so does its ESP32' : ' and its call key'}, and must be set up again before it works here.`
+      + (what === 'anchor' ? ' Until then it may claim anchor number 1 on the mesh: keep it unplugged from power except here.' : ''))) return;
+    b.disabled = true; spost('setup/reset', {port: b.dataset.sreset}); return;
   }
   if (b.dataset.sretry) spost('setup/retry', {port: b.dataset.sretry});
 });

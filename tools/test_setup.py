@@ -107,7 +107,7 @@ check("set up before the site exists -> 409", post("/setup/start", {"port": w91}
 # --- the team's bench: init --bench (0xFFFE), refused without --bench
 check("0xFFFE needs --bench", sp.main(["--registry", str(reg_path), "init", "--company", "0xFFFE"]) == 1)
 check("init --bench", sp.main(["--registry", str(reg_path), "init", "--bench", "--name", "Bench"]) == 0)
-check("site is 0xFFFE, bench", snap()["site"]["company"] == "0xFFFE" and snap()["site"]["bench"])
+check("site is 0xFFFE", snap()["site"]["company"] == "0xFFFE" and "bench" not in snap()["site"])
 check("a second site from the page -> 409", post("/setup/site", {"name": "Other"})[0] == 409)
 
 # --- set up wearable 91 from the page
@@ -317,6 +317,66 @@ check("start without a port -> 400", post("/setup/start", {})[0] == 400)
 check("unknown port -> 409", post("/setup/start", {"port": "/dev/nope"})[0] == 409)
 state.set_wearer(91, "Grandma")
 check("set_wearer saves the name", json.loads((T / "names.json").read_text())["wearables"] == {"91": "Grandma"})
+
+# --- the user picks the number (2026-12-09)
+st.taken = state.ids_in_use
+wc = board("wearable", "wc", fake_board="safenet_wearable", fake_uid="c1c1c1c1c1c1c1c1")
+plugged_ports[wc] = "wc"
+b = wait(wc, ("ready",))
+check("wearable ID out of range -> 409", post("/setup/start", {"port": wc, "id": 5})[0] == 409)
+check("chosen free ID 97 -> 204", post("/setup/start", {"port": wc, "id": 97})[0] == 204)
+b = wait(wc, ("done", "failed"), 30)
+check(f"set up as the chosen 97 ({b['state']}: {b['msg']})", b["state"] == "done" and b["new_id"] == 97
+      and sp.query_port(wc, "nrf")["id"] == "97")
+wd = board("wearable", "wd", fake_board="safenet_wearable", fake_uid="d1d1d1d1d1d1d1d1")
+plugged_ports[wd] = "wd"
+b = wait(wd, ("ready",))
+k91 = json.loads(keys_path.read_text())["91"]
+code, why = post("/setup/start", {"port": wd, "id": 91})
+check("ID held by another registered board -> 412 asking to confirm", code == 412 and "already given" in why)
+check("nothing started", wait(wd, ("ready",), 1)["state"] == "ready")
+check("force -> 204", post("/setup/start", {"port": wd, "id": 91, "force": True})[0] == 204)
+b = wait(wd, ("done", "failed"), 30)
+reg = sp.Registry.load(reg_path)
+holders = [x["uid"] for x in reg.devices if x["kind"] == "nrf" and x["role"] == "wearable" and x["id"] == 91]
+check("taken over: only the new board holds 91", b["state"] == "done" and holders == ["d1d1d1d1d1d1d1d1"])
+check("taken over: a fresh voice key", json.loads(keys_path.read_text())["91"] != k91)
+state.wearables["120"] = {"moves": 0}  # heard, never set up here
+we = board("wearable", "we", fake_board="safenet_wearable", fake_uid="e1e1e1e1e1e1e1e1")
+plugged_ports[we] = "we"
+wait(we, ("ready",))
+code, why = post("/setup/start", {"port": we, "id": 120})
+check("ID heard recently -> 412", code == 412 and "heard" in why)
+
+# --- factory reset from the page
+check("reset -> 204", post("/setup/reset", {"port": wc})[0] == 204)
+b = wait(wc, ("ready", "failed"), 30)
+info = sp.query_port(wc, "nrf")
+check(f"reset: back to factory, ready again ({b['state']}: {b['msg']})", b["state"] == "ready"
+      and info["prov"] == "0" and not b.get("resetting"))
+check("reset: the hub forgot it", not any(x["uid"] == "c1c1c1c1c1c1c1c1" for x in sp.Registry.load(reg_path).devices))
+check("reset of an unknown port -> 409", post("/setup/reset", {"port": "/dev/nope"})[0] == 409)
+check("reset of a silent board -> 409", post("/setup/reset", {"port": old})[0] == 409)
+
+# --- rename the hub
+check("rename -> 204", post("/setup/site", {"name": "Maple House", "rename": True})[0] == 204)
+check("renamed, same company", snap()["site"]["name"] == "Maple House" and snap()["site"]["company"] == "0xFFFE")
+
+# --- the relay app's wearer list
+tok = "t" * 24
+(T / "tok").write_text(tok)
+d.PHONE_TOKEN_PATH = str(T / "tok")
+state.registry_path = str(reg_path)
+j = json.loads(urllib.request.urlopen(f"{base}/phone/{tok}/wearers", timeout=5).read())
+ids = [x["id"] for x in j["wearers"]]
+check("wearers: company, site", j["company"] == "FFFE" and j["site"] == "Maple House")
+check("wearers: registered, named and heard, in order (97 was reset)", ids == sorted(ids) and {64, 91, 120} <= set(ids) and 97 not in ids
+      and {"id": 91, "name": "Grandma"} in j["wearers"])
+try:
+    urllib.request.urlopen(f"{base}/phone/{'x' * 24}/wearers", timeout=5)
+    check("wearers: wrong token -> 404", False)
+except urllib.error.HTTPError as e:
+    check("wearers: wrong token -> 404", e.code == 404)
 
 for p in procs:
     p.kill()
