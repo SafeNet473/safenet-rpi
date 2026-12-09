@@ -422,6 +422,18 @@ class State:
             }
         return a
 
+    def known_wearable(self, wid):
+        """wid is named on this hub or set up through it (the registry). Called
+        with the lock held."""
+        if str(wid) in self.names["wearables"]:
+            return True
+        try:
+            with open(self.registry_path) as f:
+                return any(str(x.get("id")) == str(wid) for x in json.load(f).get("devices", [])
+                           if x.get("kind") == "nrf" and x.get("role") == "wearable")
+        except (OSError, ValueError, TypeError, AttributeError):
+            return False
+
     def phone_wearers(self):
         """{wid: name} for the relay phone (QR and /phone/<token>/wearers):
         wearables heard, named, or set up on this hub."""
@@ -592,9 +604,16 @@ class State:
             elif kind == "WHERE":
                 # Root's 10 s summary. Only fills in a wearable we have no location
                 # for yet (dashboard started after its LOC FOUND); LOC events rule.
+                # The root reports every wearable heard since its boot until it
+                # reboots, so a not-located one (a=0) that this hub neither lists
+                # nor knows (named or set up) is a board that went silent under
+                # that number (set up again under a new one, or removed): it must
+                # not come back as a lost wearable.
+                aid = int(kv["a"])
+                if not aid and kv["w"] not in self.wearables and not self.known_wearable(kv["w"]):
+                    return
                 w = self.wearables.setdefault(kv["w"], {"moves": 0})
                 if "since" not in w:
-                    aid = int(kv["a"])
                     if aid:
                         w.update(anchor=aid, state="attached", rssi=int(kv["rssi"]), since=now)
                         self.event("attach", f"Wearable {kv['w']} at Anchor {aid}  ({kv['rssi']} dBm, from WHERE)")
