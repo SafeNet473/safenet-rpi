@@ -155,6 +155,42 @@ try:
 finally:
     sn_alert.urllib.request.urlopen = real
 
+# --- the address phones use (2026-12-09): saved from the page, checked first
+d.PHONE_TOKEN_PATH = os.path.join(T, "tok")
+os.environ["SN_PUBLIC_URL_FILE"] = os.path.join(T, "public-url")
+os.environ.pop("SN_PUBLIC_URL", None)
+check("no address saved: the LAN one", d.public_base_how(8080)[1] == "lan")
+check("check fails for a dead address", "can't be reached" in d.check_public_url("http://127.0.0.1:9", "x" * 24, 2))
+
+
+def pub(body):
+    r = urllib.request.Request(base + "/setup/public-url", data=json.dumps(body).encode(), method="POST")
+    try:
+        return urllib.request.urlopen(r, timeout=15).status, ""
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+import sn_contacts  # noqa: E402
+st.contacts = os.path.join(T, "contacts.json")
+sn_contacts.set_pin("1234", st.contacts)
+check("save without the PIN -> 403", pub({"url": base, "pin": "0"})[0] == 403)
+check("a path in it -> 400", pub({"url": base + "/x", "pin": "1234"})[0] == 400)
+code, why = pub({"url": "http://127.0.0.1:9", "pin": "1234"})
+check("an address that doesn't reach the hub -> 409, not saved", code == 409 and "Not saved" in why
+      and d.public_base_how()[1] == "lan")
+st.registry_path = os.path.join(T, "provisioning.json")
+json.dump({"company": 0xFFFE, "name": "Test", "devices": []}, open(st.registry_path, "w"))
+check("this hub's own address reaches it -> 204", pub({"url": base + "/", "pin": "1234"})[0] == 204)
+check("saved, without the slash", d.public_base_how() == (base, "saved"))
+s2 = json.loads(urllib.request.urlopen(base + "/state").read())
+check("/state shows it", s2["phone_base"] == {"url": base, "how": "saved"})
+os.environ["SN_PUBLIC_URL"] = "https://env.example.org"
+check("saved beats SN_PUBLIC_URL", d.public_base() == base)
+check("clear -> 204", pub({"url": "", "pin": "1234"})[0] == 204)
+check("cleared: SN_PUBLIC_URL again", d.public_base_how() == ("https://env.example.org", "env"))
+os.environ.pop("SN_PUBLIC_URL")
+
 # --- missing token file turns the path off
 os.remove(os.path.join(T, "tok"))
 check("no token file -> 404", phone("test", 91, 1, "FALL") == 404)

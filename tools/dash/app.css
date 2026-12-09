@@ -453,3 +453,5 @@ h2 {
 #dslots .slot .field { flex: 1; }
 .sitebox #siterename { margin-left: auto; }
 .site:empty { display: none; }
+.phonebase { margin-bottom: 12px; } .phonebase .btn { margin-left: 6px; padding: 2px 8px; min-height: 0; }
+.phonebase .warnv { color: var(--warn); }

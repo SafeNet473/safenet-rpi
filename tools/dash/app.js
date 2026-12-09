@@ -595,6 +595,13 @@ function renderSetup(s) {
       <button class="btn primary" id="sitego">Create</button></div></div>`;
   } else sc = `<div class="panel muted">Guided setup is off on this hub${st.why ? ` (${esc(st.why)})` : ''}.</div>`;
   $('sitecard').innerHTML = sc;
+  const pb = s.phone_base;
+  if (pb && $('baseform').hidden) {
+    const lan = pb.how === 'lan';
+    $('phonebase').innerHTML = `<div class="${lan ? 'warnv' : 'muted'}" style="font-size:14px">Phones send alerts to <b>${esc(pb.url)}</b>${
+      lan ? ': this hub\'s own address, which only works on the same network and stops working when it changes. Set the tunnel\'s address.' : pb.how === 'saved' ? ' (checked through the tunnel when it was set)' : ' (SN_PUBLIC_URL)'}
+      <button class="btn ghost" type="button" id="basechange">Change</button></div>`;
+  }
   const boards = st.boards || [];
   $('setupboards').innerHTML = boards.length ? boards.map(b => {
     const cls = b.state === 'done' || b.state === 'already' ? 'done' : ['failed', 'no_reply', 'busy'].includes(b.state) ? 'bad' : '';
@@ -697,6 +704,24 @@ function renderRooms(s) {
     i.onkeydown = e => { if (e.key === 'Enter') i.blur(); };
   });
 }
+
+// The address phones use (the QR's webhook base): checked by the hub before it is saved.
+$('view-setup').addEventListener('click', e => {
+  if (!e.target.closest('#basechange')) return;
+  $('baseurl').value = S && S.phone_base && S.phone_base.how !== 'lan' ? S.phone_base.url : '';
+  $('baseform').hidden = false; $('phonebase').innerHTML = ''; $('basemsg').textContent = ''; $('baseurl').focus();
+});
+$('basecancel').onclick = () => { $('baseform').hidden = true; tick(); };
+$('baseform').onsubmit = async e => {
+  e.preventDefault();
+  const m = $('basemsg');
+  m.className = 'msg'; m.textContent = 'Checking it through the tunnel…';
+  try {
+    const r = await post('setup/public-url', {url: $('baseurl').value.trim(), pin: $('basepin').value});
+    if (r.ok) { $('basepin').value = ''; $('baseform').hidden = true; m.textContent = ''; qrData = null; $('qrout').hidden = true; $('qrform').hidden = false; tick(); return; }
+    m.className = 'msg err'; m.textContent = (await r.text()) || 'Error ' + r.status;
+  } catch (err) { m.className = 'msg err'; m.textContent = 'Dashboard not reachable.'; }
+};
 
 // Phone app: the safenet://setup link for the Android relay app, as a QR code.
 $('qrform').onsubmit = async e => {

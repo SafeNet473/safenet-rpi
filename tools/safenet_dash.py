@@ -120,6 +120,8 @@ import termios
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.error
+import urllib.request
 from urllib.parse import parse_qs, quote, urlsplit
 
 import sn_alert
@@ -935,6 +937,8 @@ class State:
         s["setup"] = self.setup.snapshot() if self.setup else {"ok": False, "why": "off", "boards": []}
         company, name = load_site(self.registry_path)
         s["site"] = {"company": f"0x{company:04X}", "name": name} if company else None
+        base, how = public_base_how(self.http_port)
+        s["phone_base"] = {"url": base, "how": how}
         with self.lock:
             wids = set(self.wearables) | set(self.names["wearables"])
         try:
@@ -983,13 +987,47 @@ def load_site(path):
         return 0, ""
 
 
-def public_base(http_port=8080):
-    """Where the phone reaches this dashboard: $SN_PUBLIC_URL, else the LAN IP."""
+def public_url_path():
+    """The address saved from the page (Setup, Phone app), next to the phone token."""
+    return os.environ.get("SN_PUBLIC_URL_FILE") or os.path.join(
+        os.path.dirname(PHONE_TOKEN_PATH), "public-url")
+
+
+def public_base_how(http_port=8080):
+    """(base, how): where the relay phone reaches this dashboard. how: "saved"
+    (set on the page, checked through the tunnel when saved), "env"
+    ($SN_PUBLIC_URL), or "lan": http://<this machine's IP>, which only works
+    on the same network and breaks when the address changes (DHCP)."""
+    try:
+        with open(public_url_path()) as f:
+            saved = f.read().strip()
+        if saved:
+            return saved.rstrip("/"), "saved"
+    except OSError:
+        pass
     env = os.environ.get("SN_PUBLIC_URL", "").strip()
     if env:
-        return env.rstrip("/")
+        return env.rstrip("/"), "env"
     ips = lan_ips()
-    return f"http://{ips[0] if ips else '127.0.0.1'}:{http_port}"
+    return f"http://{ips[0] if ips else '127.0.0.1'}:{http_port}", "lan"
+
+
+def public_base(http_port=8080):
+    return public_base_how(http_port)[0]
+
+
+def check_public_url(url, token, timeout=8.0):
+    """"" if url reaches this dashboard's phone path (GET <url>/phone/<token>/wearers
+    answers 200 with a wearer list), else why not, for the user."""
+    try:
+        with urllib.request.urlopen(f"{url}/phone/{token}/wearers", timeout=timeout) as r:
+            d = json.loads(r.read(65536))
+        return "" if isinstance(d, dict) and "wearers" in d else "it answered, but not like this hub"
+    except urllib.error.HTTPError as e:
+        return (f"it answered {e.code}: " + ("not this hub, or the tunnel doesn't pass /phone/ here"
+                                             if e.code == 404 else "the tunnel can't reach the hub"))
+    except Exception as e:
+        return f"it can't be reached ({getattr(e, 'reason', e)})"
 
 
 def phone_token_ok(given, path=None):
@@ -1112,6 +1150,9 @@ def make_handler(state):
             if self.path == "/schedule":
                 self.post_schedule()
                 return
+            if self.path == "/setup/public-url":
+                self.post_public_url()
+                return
             if self.path.startswith("/setup/"):
                 self.post_setup()
                 return
@@ -1206,6 +1247,56 @@ def make_handler(state):
                     "wearers": [{"id": int(w), "name": n} for w, n in
                                 sorted(ws.items(), key=lambda kv: int(kv[0]))]}
             self.send_body(json.dumps(body).encode(), "application/json")
+
+        def post_public_url(self):
+            """/setup/public-url {"url": "https://safenet.example.org", "pin": ...}:
+            the address phones use (the QR's webhook base), with the setup PIN.
+            Checked first: the hub fetches its own wearer list through it. An
+            empty url goes back to $SN_PUBLIC_URL or the LAN address."""
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+                if not 0 < n <= 1024:
+                    raise ValueError("bad length")
+                d = json.loads(self.rfile.read(n))
+                url = str(d.get("url", "")).strip().rstrip("/")
+            except (ValueError, TypeError):
+                self.reply(400, "bad request")
+                return
+            why = state.pin_ok(d.get("pin"))
+            if why:
+                self.reply(429 if "try again" in why else 409 if "no setup PIN" in why else 403, why)
+                return
+            if url:
+                u = urlsplit(url)
+                if u.scheme not in ("http", "https") or not u.hostname or u.query or u.fragment \
+                        or u.path not in ("", "/"):
+                    self.reply(400, "give just the address, e.g. https://safenet.example.org")
+                    return
+                try:
+                    tok = phone_token()
+                except OSError as e:
+                    self.reply(500, f"cannot create the phone token: {e}")
+                    return
+                why = check_public_url(url, tok)
+                if why:
+                    self.reply(409, f"{url} doesn't reach this hub: {why}. Not saved.")
+                    return
+            path = public_url_path()
+            try:
+                if url:
+                    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+                    with open(path + ".tmp", "w") as f:
+                        f.write(url + "\n")
+                    os.replace(path + ".tmp", path)
+                elif os.path.exists(path):
+                    os.remove(path)
+            except OSError as e:
+                self.reply(500, f"cannot save: {e}")
+                return
+            with state.lock:
+                state.event("msg", f"Phones now reach the hub at {public_base(state.http_port)}"
+                            + ("" if url else " (saved address cleared)"))
+            self.reply(204)
 
         def get_phone_qr(self):
             """/setup/phone-qr?pin=<setup PIN> -> {"uri": "safenet://setup?..."}."""

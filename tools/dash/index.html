@@ -58,6 +58,16 @@
         <h2>Phone app</h2>
         <div class="panel" id="phonecard">
           <p>Scan this code with the SafeNet relay app on the family's or the nurse's Android phone. It fills in the alert address, this site and its residents.</p>
+          <div class="phonebase" id="phonebase"></div>
+          <form id="baseform" class="stack" autocomplete="off" hidden>
+            <label class="field"><span>Address phones use (the tunnel's, e.g. https://safenet.example.org; empty = this hub's own)</span>
+              <input id="baseurl" type="url" placeholder="https://safenet.example.org"></label>
+            <div class="row-form"><label class="field"><span>Setup PIN</span>
+              <input id="basepin" type="password" inputmode="numeric" autocomplete="off"></label>
+              <button class="btn primary" type="submit">Check and save</button>
+              <button class="btn ghost" type="button" id="basecancel">Cancel</button></div>
+            <div class="msg" id="basemsg" role="status"></div>
+          </form>
           <form id="qrform" class="row-form" autocomplete="off">
             <label class="field"><span>Setup PIN</span>
               <input id="qrpin" type="password" inputmode="numeric" autocomplete="off" placeholder="4 to 12 digits"></label>
