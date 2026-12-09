@@ -13,7 +13,9 @@ const REMIND = {
   1: {label: 'Medication', sub: 'Time to take medicine'},
   2: {label: 'Check phone', sub: 'Family is calling'},
   3: {label: 'Nurse station', sub: 'Please come over'},
+  4: {label: 'Drink water', sub: 'Time for some water'},
 };
+const remindLabel = id => (REMIND[id] || {}).label || `Reminder ${id}`;
 const SITE_LIST = {
   if_empty: 'Site numbers only if no family numbers',
   also: 'Family, then the site numbers',
@@ -139,7 +141,7 @@ function inCall(w) { return !!(w && w.call && !w.call.final && LIVE_CALL.include
 function noVoice(s, w) { return !!(w && w.call && w.call.phase === 'NO_VOICE' && s.now - w.call.wall < NO_VOICE_SHOW_S); }
 function residentStatus(s, r) {
   const w = r.w;
-  if (r.open) return {chip: r.open.kind === 'SOS' ? 'SOS' : 'FALL', cls: 'alert', rank: 0};
+  if (r.open) return {chip: r.open.kind === 'SOS' ? 'SOS' : r.open.kind === 'REMINDER' ? 'PLEASE CALL' : 'FALL', cls: 'alert', rank: 0};
   if (inCall(w)) return {chip: 'CALL IN PROGRESS', cls: 'info', rank: 1};
   if (noVoice(s, w)) return {chip: 'NO VOICE LINK', cls: 'warn', rank: 2};
   if (!w || w.state !== 'attached' || w.seen_age > OFFLINE_S) return {chip: 'OFFLINE', cls: 'off', rank: 5};
@@ -164,22 +166,20 @@ function whereOf(s, r) {
   return ['Not connected', ''];
 }
 
-// Battery as 5 bars, not a percentage: the gauge comes from the cell voltage,
-// which is only good to roughly a fifth (and reads high while charging).
-function battBars(pct) { return pct <= 0 ? 0 : Math.min(5, Math.ceil(pct / 20)); }
-function barsHtml(n, chg) {
-  let segs = '';
-  for (let i = 1; i <= 5; i++) segs += `<b class="${i <= n ? 'on' : ''}"></b>`;
-  return `<span class="batt${chg ? ' chg' : ''}" title="${n} of 5 bars${chg ? ' · charging' : ''}"><i>${segs}</i>${chg ? '<em>+</em>' : ''}</span>`;
-}
 function battFact(s, w) {
   const b = w && w.batt;
   if (!b) return {v: '—', cls: 'mutedv'};
+  // A battery icon (vendor/battery-icons.js), not a percentage: the ADC and the
+  // cell curve are too rough for one. The % and voltage are in the tooltip (and
+  // the System tab).
   const pct = Math.max(0, Math.min(100, b.pct));
+  const n = battLevel(pct);
   const chg = b.chg === 'charging' || b.chg === 'full';
-  const bar = barsHtml(battBars(pct), chg);
-  if (!w.batt_fresh) return {v: `${bar} <span class="muted">(old)</span>`, cls: 'mutedv'};
-  if (b.chg === 'fault') return {v: 'Charger fault', cls: 'alert'};
+  const tip = `${chg ? (b.chg === 'full' ? 'Charged · ' : 'Charging · ') : ''}${pct}% · ${(b.mv / 1000).toFixed(2)} V`;
+  const bar = `<span class="batt${chg ? ' chg' : ''}" title="${tip}" aria-label="battery ${
+    b.chg === 'charging' ? 'charging' : `${n} of 4 bars`}">${battIcon(b.chg === 'charging' ? 'charging' : b.chg === 'full' ? 4 : n)}</span>`;
+  if (!w.batt_fresh) return {v: `${bar} (old)`, cls: 'mutedv'};
+  if (b.chg === 'fault') return {v: `<span class="batt" title="Charger fault · ${tip}">${battIcon('warning')}Fault</span>`, cls: 'alert'};
   if (chg) return {v: bar, cls: ''};
   return {v: bar, cls: b.chg === 'discharging' && pct <= s.low_batt_pct ? 'warn' : ''};
 }
@@ -214,14 +214,16 @@ function renderResidents(s, rs) {
     const [where, sub] = whereOf(s, r), w = r.w;
     const batt = battFact(s, w), worn = wornFact(s, w), seen = seenFact(s, w);
     let note = '';
-    if (r.open) note = `<div class="card-note">${esc(r.open.kind === 'SOS' ? 'Help button pressed' : 'Fall detected')} ${esc(ago(r.open.age))}</div>`;
+    if (r.open && r.open.kind === 'REMINDER') note = `<div class="card-note">${esc(remindLabel(r.open.rid))} reminder ${esc(r.open.why)}: call them</div>`;
+    else if (r.open) note = `<div class="card-note">${esc(r.open.kind === 'SOS' ? 'Help button pressed' : 'Fall detected')} ${esc(ago(r.open.age))}</div>`;
     else {
       const rm = w && w.remind;
-      if (rm && s.now - rm.t < 300) {
-        const what = (REMIND[rm.id] || {}).label || `Reminder ${rm.id}`;
-        note = rm.status === 'played' ? `<div class="card-note okv">${esc(what)} reminder played ✓</div>`
+      if (rm && (rm.status === 'played' || s.now - rm.t < 300)) {
+        const what = remindLabel(rm.id);
+        note = rm.status === 'played' ? `<div class="card-note">${esc(what)} reminder playing · waiting for green</div>`
+          : rm.status === 'confirmed' ? `<div class="card-note okv">${esc(what)} confirmed by the resident ✓</div>`
           : rm.status === 'failed' ? `<div class="card-note warnv">${esc(what)} reminder not delivered</div>`
-          : `<div class="card-note">${esc(what)} reminder sending…</div>`;
+          : rm.status === 'missed' ? '' : `<div class="card-note">${esc(what)} reminder sending…</div>`;
       }
     }
     return `<button class="card s-${r.cls}" data-open="${esc(r.id)}" aria-label="${esc(r.name)}: ${esc(r.chip)}">
@@ -245,7 +247,8 @@ function renderTakeover(s, rs) {
   const cur = open[open.length - 1];
   if (!cur) { $('takeover').hidden = true; return; }
   $('takeover').hidden = false;
-  $('tokind').textContent = cur.kind === 'SOS' ? 'SOS — help button pressed' : 'Fall detected';
+  $('tokind').textContent = cur.kind === 'SOS' ? 'SOS — help button pressed'
+    : cur.kind === 'REMINDER' ? `${remindLabel(cur.rid)} reminder ${cur.why}` : 'Fall detected';
   $('towho').textContent = wname(s, cur.w);
   let where;
   if (cur.located) { const p = place(s, cur.anchor); where = `${esc(p.room)}${p.anchor ? ` <span class="anchor">${esc(p.anchor)}</span>` : ''}`; }
@@ -255,7 +258,8 @@ function renderTakeover(s, rs) {
   $('towhen').textContent = `${dur(cur.age)} ago · at ${clock(cur.wall)} · Wearable ${cur.w}`;
   const w = s.wearables.find(x => String(x.id) === String(cur.w));
   const note = $('tonote');
-  if (noVoice(s, w)) { note.className = 'to-note'; note.textContent = 'No voice link: the wearable cannot take a call here. Go in person.'; note.hidden = false; }
+  if (cur.kind === 'REMINDER') { note.className = 'to-note'; note.textContent = `They did not press green. Please call them (Call in their panel), or check on them in person.`; note.hidden = false; }
+  else if (noVoice(s, w)) { note.className = 'to-note'; note.textContent = 'No voice link: the wearable cannot take a call here. Go in person.'; note.hidden = false; }
   else if (inCall(w)) { note.className = 'to-note info'; note.textContent = `Voice call: ${CALL_TEXT[w.call.phase] || w.call.phase}`; note.hidden = false; }
   else note.hidden = true;
   $('tomore').textContent = open.length > 1 ? `${open.length - 1} more unacknowledged alert${open.length > 2 ? 's' : ''} after this one` : '';
@@ -343,6 +347,16 @@ function buildDrawer() {
       <div class="remind-btns">${Object.entries(REMIND).map(([k, v]) =>
         `<button class="btn" data-remind="${k}">${esc(v.label)}<small>${esc(v.sub)}</small></button>`).join('')}</div>
       <div class="remind-state" id="dremind" role="status"></div></section>
+    <section class="sect"><h3>Reminder schedule</h3>
+      <div class="muted" style="font-size:14px" id="dschednow"></div>
+      <form class="stack" id="dsched" autocomplete="off">
+        <div id="dslots"></div>
+        <div class="btn-row"><button class="btn" type="button" id="dslotadd">Add a time</button></div>
+        <div class="row-form"><label class="field"><span>Setup PIN</span><input id="dspin" type="password" inputmode="numeric" autocomplete="off"></label>
+          <button class="btn primary" type="submit">Save schedule</button></div>
+        <div class="muted" style="font-size:14px">Sent every day at these times. The wearable repeats it until the resident presses green.</div>
+      </form>
+      <div class="msg" id="dsmsg"></div></section>
     <section class="sect"><h3>Recent alerts</h3><div class="alist" id="dalerts"></div></section>
     <section class="sect"><h3>Name</h3>
       <form class="row-form" id="dnameform" autocomplete="off">
@@ -362,6 +376,25 @@ function buildDrawer() {
       <div class="msg" id="dcmsg"></div></section>`;
   const c = ((s.contacts || {}).wearables || {})[id];
   if (c) $('dsite').value = c.site_list;
+  const slotRow = (sl = {at: '08:00', id: 1}) => `<div class="row-form slot">
+      <label class="field"><span>Time</span><input type="time" class="sat" value="${esc(sl.at)}" required></label>
+      <label class="field"><span>Reminder</span><select class="sid">${Object.entries(REMIND).map(([k, v]) =>
+        `<option value="${k}"${+k === sl.id ? ' selected' : ''}>${esc(v.label)}</option>`).join('')}</select></label>
+      <button class="btn" type="button" data-slotdel>Remove</button></div>`;
+  $('dslots').innerHTML = ((s.schedule || {})[id] || []).map(slotRow).join('');
+  $('dslotadd').onclick = () => $('dslots').insertAdjacentHTML('beforeend', slotRow());
+  $('dslots').onclick = e => { const b = e.target.closest('[data-slotdel]'); if (b) b.closest('.slot').remove(); };
+  $('dsched').onsubmit = async e => {
+    e.preventDefault();
+    const m = $('dsmsg');
+    const items = [...$('dslots').querySelectorAll('.slot')].map(x => ({at: x.querySelector('.sat').value, id: +x.querySelector('.sid').value}));
+    try {
+      const r = await post('schedule', {id: +id, pin: $('dspin').value, items});
+      if (r.ok) { m.className = 'msg okm'; m.textContent = items.length ? 'Schedule saved.' : 'Schedule cleared.'; $('dspin').value = ''; }
+      else { m.className = 'msg err'; m.textContent = (await r.text()) || 'Error ' + r.status; }
+    } catch (err) { m.className = 'msg err'; m.textContent = 'Dashboard not reachable.'; }
+    tick();
+  };
 
   $('dcall').onclick = () => callCmd('call');
   $('dend').onclick = () => callCmd('end');
@@ -414,9 +447,11 @@ function remindHtml(s, id, w) {
   let rm = srv;
   if (loc && (!srv || srv.t < loc.t - 1)) rm = {id: loc.id, status: 'requested', t: loc.t};
   if (!rm) return '<span class="muted">The resident hears the reminder on their wearable.</span>';
-  const what = (REMIND[rm.id] || {}).label || `Reminder ${rm.id}`;
+  const what = remindLabel(rm.id);
   const age = s.now - rm.t;
-  if (rm.status === 'played') return `<span class="tag okv">Played ✓</span><span>${esc(what)} · ${esc(ago(age))}${rm.a ? ` · via Anchor ${rm.a}` : ''}</span>`;
+  if (rm.status === 'confirmed') return `<span class="tag okv">Confirmed ✓</span><span>${esc(what)} · the resident pressed green ${esc(ago(age))}</span>`;
+  if (rm.status === 'missed') return `<span class="tag err">Not confirmed</span><span>${esc(what)}: no green press in 15 min. Please call them.</span>`;
+  if (rm.status === 'played') return `<span class="tag pend">Playing</span><span>${esc(what)} · repeats every 2 min until they press green${rm.a ? ` · via Anchor ${rm.a}` : ''}</span>`;
   if (rm.status === 'failed') return `<span class="tag err">Failed</span><span>${esc(what)}: the wearable did not confirm within 60 s</span>`;
   if (rm.status === 'requested' && age > 10) return `<span class="tag err">No reply</span><span>${esc(what)}: the hub did not confirm sending it</span>`;
   return `<span class="spinner" aria-hidden="true"></span><span class="tag pend">${rm.status === 'sent' ? 'Sent' : 'Sending'}</span><span>${esc(what)} · waiting for the wearable…</span>`;
@@ -438,6 +473,8 @@ function updateDrawer(s) {
   const c = w && w.call;
   $('dcallst').innerHTML = c ? `<b>${esc(CALL_TEXT[c.phase] || c.phase)}</b>${c.anchor ? ` · Anchor ${c.anchor}` : ''} · ${esc(ago(s.now - c.wall))}` : 'No call.';
   $('dremind').innerHTML = remindHtml(s, id, w);
+  const sl = (s.schedule || {})[id] || [];
+  $('dschednow').textContent = sl.length ? 'Every day: ' + sl.map(x => `${x.at} ${remindLabel(x.id).toLowerCase()}`).join(' · ') : 'No scheduled reminders.';
   $('dalerts').innerHTML = r.alerts.length ? r.alerts.slice(0, 8).map(x => {
     const p = x.located ? place(s, x.anchor) : null;
     return `<div class="aitem"><span><span class="k ${x.acked ? '' : 'alertv'}">${esc(x.kind)}</span> · ${esc(p ? p.room : x.anchor === null && x.sources.includes('phone') ? 'via relay phone' : 'locating…')}${phoneWhere(x)}</span>
@@ -607,7 +644,7 @@ function renderSystem(s) {
       <td><span class="pill ${w.state === 'attached' ? 'ok' : 'warn'}">${esc(w.state)}</span></td><td>${w.anchor ? 'Anchor ' + esc(w.anchor) : '—'}</td>
       <td>${w.rssi ?? '—'} dBm${inCall(w) ? ' (before the call)' : ''}</td>
       <td class="wrap">${w.heard && w.heard.length ? w.heard.map(x => `A${esc(x.a)} ${x.avg} dBm`).join(', ') : '—'}</td>
-      <td>${w.moves}</td><td>${esc(ago(w.age))}</td><td>${w.batt ? `${barsHtml(battBars(w.batt.pct), false)} · ${(w.batt.mv / 1000).toFixed(2)} V · ${esc(w.batt.chg)}` : '—'}</td></tr>`).join('')
+      <td>${w.moves}</td><td>${esc(ago(w.age))}</td><td>${w.batt ? `${w.batt.pct}% · ${(w.batt.mv / 1000).toFixed(2)} V · ${esc(w.batt.chg)}` : '—'}</td></tr>`).join('')
       || '<tr class="empty-row"><td colspan="8">No wearable heard yet.</td></tr>');
 
   const calls = s.wearables.filter(w => w.call);
