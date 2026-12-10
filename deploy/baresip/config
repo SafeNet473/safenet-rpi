@@ -7,6 +7,10 @@
 poll_method		epoll
 sip_listen		0.0.0.0:5060
 call_local_timeout	120
+# End a call after 20 s with no RTP. Twilio sends RTP all through a call, even in
+# silence. If its BYE is lost, the call stays up and holds the loopback card,
+# and every later call answers on line 2 with no audio (2026-12-10).
+rtp_timeout		20
 audio_player		alsa,hw:Loopback,0,1
 audio_source		alsa,hw:Loopback,1,0
 audio_alert		alsa,null

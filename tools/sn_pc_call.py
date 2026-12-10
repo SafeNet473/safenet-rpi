@@ -56,6 +56,7 @@ import ctypes
 import json
 import math
 import os
+import socket
 import struct
 import subprocess
 import sys
@@ -297,6 +298,58 @@ class Twilio:
         self._req(f"Calls/{sid}.json", {"Status": "completed"})
 
 
+class Baresip:
+    """baresip's ctrl_tcp port (deploy/baresip/config), JSON in netstrings.
+
+    If Twilio's BYE never reaches baresip, baresip keeps the call up and holds the
+    loopback card. The next call then answers on line 2 with no audio: the phone
+    hears ringing and is hung up (2026-12-10). So the bridge clears baresip's calls
+    before it dials and after the phone hangs up."""
+
+    def __init__(self, addr):
+        host, _, port = addr.rpartition(":")
+        self.addr = (host or "127.0.0.1", int(port))
+
+    def _cmd(self, command):
+        body = json.dumps({"command": command, "token": command}).encode()
+        with socket.create_connection(self.addr, timeout=2) as s:
+            s.sendall(b"%d:%s," % (len(body), body))
+            buf, end = b"", time.monotonic() + 2
+            while time.monotonic() < end:
+                while True:   # whole netstrings in buf; events come in among them
+                    head, colon, rest = buf.partition(b":")
+                    if not colon or not head.isdigit() or len(rest) < int(head) + 1:
+                        break
+                    n = int(head)
+                    msg, buf = json.loads(rest[:n]), rest[n + 1:]
+                    if msg.get("response"):
+                        return msg.get("data", "")
+                d = s.recv(4096)
+                if not d:
+                    break
+                buf += d
+        raise RuntimeError(f"baresip: no answer to {command}")
+
+    def calls(self):
+        data = self._cmd("listcalls")
+        i = data.find("Active calls (")
+        return int(data[i + 14:data.index(")", i)]) if i >= 0 else 0
+
+    def hang_up_all(self, why):
+        """Hang up every call baresip holds (1.1.0's hangup takes one at a time)."""
+        try:
+            for _ in range(4):
+                n = self.calls()
+                if not n:
+                    return
+                print(f"phone: baresip still holds {n} call(s) {why}: hanging up", flush=True)
+                self._cmd("hangup")
+                time.sleep(0.3)
+            print("phone: baresip won't hang up: restart safenet-sip", flush=True)
+        except (OSError, ValueError, RuntimeError) as e:
+            print(f"phone: can't reach baresip's ctrl port: {e}", flush=True)
+
+
 def mask(number):
     return number[:-4].rstrip("0123456789") + "***" + number[-4:] if len(number) > 4 else "***"
 
@@ -345,6 +398,7 @@ class Call:
                 ["arecord", "-D", args.loop_in, *alsa], stdout=subprocess.PIPE)
             self.down8, self.up16 = Resample2(up=False), Resample2(up=True)
             self.twilio = Twilio(args.sip_uri, args.voice)
+            self.baresip = Baresip(args.sip_ctrl)
             self.rounds = args.rounds
             self.dialing = None   # stream id the phone thread is working on
             self.state_file = args.state_file
@@ -631,6 +685,15 @@ class Call:
     def phone(self, stream, wearable, kind, anchor=0):
         """--sip: ring each number until one answers; that call carries the audio
         until either side ends it."""
+        if not self.twilio.ok:
+            return self._phone(stream, wearable, kind, anchor)
+        self.baresip.hang_up_all("from an earlier call")
+        try:
+            return self._phone(stream, wearable, kind, anchor)
+        finally:
+            self.baresip.hang_up_all("after the phone call")
+
+    def _phone(self, stream, wearable, kind, anchor):
         text = self.call_text(wearable, kind, anchor)
         tw = self.twilio
         numbers = self.numbers(wearable)
@@ -727,6 +790,8 @@ def main():
                     help="phone leg: Twilio calls TWILIO_TO and bridges to baresip (see above)")
     ap.add_argument("--sip-uri", default="sip:totem-001@safenet-umich.sip.twilio.com",
                     help="baresip's registered address, which Twilio dials after the alert")
+    ap.add_argument("--sip-ctrl", default="127.0.0.1:4444",
+                    help="baresip's ctrl_tcp_listen, to clear calls whose BYE was lost")
     ap.add_argument("--loop-out", default="hw:Loopback,0,0", help="--sip: wearable audio to baresip")
     ap.add_argument("--loop-in", default="hw:Loopback,1,1", help="--sip: phone audio from baresip")
     ap.add_argument("--rounds", type=int, default=3, help="--sip: times through TWILIO_TO")
