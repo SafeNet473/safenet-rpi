@@ -228,7 +228,11 @@ def load_names(path):
             # when it was first heard; only a Factory reset or Remove takes one
             # out. The heard list itself is lost on a restart, and a wearable
             # away from the anchors is the one the relay phone must keep watching.
-            "seen": {str(k): float(v) for k, v in d.get("seen", {}).items() if str(k).isdigit()}}
+            "seen": {str(k): float(v) for k, v in d.get("seen", {}).items() if str(k).isdigit()},
+            # Wearables removed or factory reset here, with when: hidden even while
+            # a board still beacons that number (a bench build keeps its built-in
+            # ID after a reset), until it is set up again or raises a fall/SOS.
+            "removed": {str(k): float(v) for k, v in d.get("removed", {}).items() if str(k).isdigit()}}
 
 
 class NameTaken(ValueError):
@@ -280,7 +284,10 @@ class State:
         self.sched_done = sn_schedule.load_done(self.sched_done_path)  # slots delivered (or given up)
         self.sched_jobs = {}  # slot key -> {"wid", "id", "t", "last_send"}
         self.setup = None     # sn_setup.Setup: boards on the Pi's USB to set up
-        self.removed = set()  # wearables forgotten (forget_wearable): the page hides their old alerts' cards
+        # Wearables forgotten (forget_wearable): not listed even while heard, and
+        # the page hides their old alerts' cards. Kept in names["removed"].
+        self.removed = set(self.names["removed"])
+        self.removed_heard = {}  # removed wid -> when a beacon was last heard under it
         self.contacts = sn_contacts.DEFAULT_PATH  # each wearer's family numbers
         self.site_numbers = []  # TWILIO_TO: never sent to the page unmasked
         self.pin_fails, self.pin_locked_until = 0, 0.0
@@ -333,6 +340,7 @@ class State:
                                            f"{x['kind']}: ending the root's call with Wearable {w}"
                                    if ok else "Root not connected: could not end the late call")
                 return x
+        self.unremove(w)  # a fall or SOS is never hidden, even from a removed wearable
         x = {"n": len(self.alerts) + 1, "w": w, "seq": seq, "kind": kind, "anchor": None,
              "rssi": None, "wall": now, "acked": None, "sources": [source]}
         x.update(extra)
@@ -529,8 +537,10 @@ class State:
             save_names(self.names_path, self.names)
             self.wearables.pop(wid, None)
             self.removed.add(wid)
+            self.names["removed"][wid] = time.time()
             if to:
-                self.removed.discard(to)
+                self.unremove(to)
+            save_names(self.names_path, self.names)
         c = sn_contacts.remove_wearable(wid, self.contacts)
         if to and c and to not in sn_contacts.load(self.contacts)["wearables"]:
             sn_contacts.set_wearable(to, c["numbers"], c["site_list"], self.contacts)
@@ -561,13 +571,25 @@ class State:
                     a.update(id=None, connected=False)
             self.event("root", f"Anchor {aid} {why}: its number is free")
 
+    def unremove(self, wid):
+        """wid is a wearable of this hub again (set up, or it raised an alarm).
+        Call with the lock held."""
+        wid = str(wid)
+        self.removed.discard(wid)
+        self.removed_heard.pop(wid, None)
+        if self.names["removed"].pop(wid, None) is not None:
+            save_names(self.names_path, self.names)
+
     def ids_in_use(self, role):
         """IDs of the anchors (HELLO, inventory) or wearables this page knows,
         for guided setup: a factory board's build ID may already be on the mesh."""
         with self.lock:
             if role == "anchor":
                 return {a["id"] for a in self.anchors.values() if a["id"] and a["id"] != 255}
-            return {int(w) for w in self.wearables if str(w).isdigit()}
+            # A removed number still on the air is in use too: hidden, not free.
+            now = time.time()
+            return {int(w) for w in self.wearables if str(w).isdigit()} | {
+                int(w) for w, t in self.removed_heard.items() if now - t < 60}
 
     def event(self, kind, text):
         self.events.appendleft({"wall": time.time(), "kind": kind, "text": text})
@@ -613,6 +635,16 @@ class State:
             if not m:
                 return
             kind, kv = m["kind"], dict(KV_RE.findall(m["rest"]))
+            if kv.get("w") in self.removed and kind in (
+                    "ATTACH", "MOVE", "DETACH", "LOC", "SIGHT", "WHERE", "ALERTAT",
+                    "REMIND", "REMINDACK", "REMINDFAIL"):
+                # Removed or factory reset here: the board may still beacon the
+                # number, but it isn't listed until set up again (or a fall/SOS).
+                if kind not in ("WHERE", "ALERTAT"):
+                    self.removed_heard[kv["w"]] = now
+                if kind in ("ATTACH", "MOVE") and "mac" in kv:
+                    self.anchor(kv["mac"])["id"] = int(kv["a"].split("->")[-1])
+                return
 
             if kind == "HELLO":
                 a = self.anchor(kv["mac"])
@@ -1644,8 +1676,11 @@ def main():
             with state.lock:
                 state.event("root", f"{role.capitalize()} {wid} set up from the dashboard"
                                     + (f" ({name})" if name else ""))
-            if role == "wearable" and name:
-                state.set_wearer(wid, name)
+            if role == "wearable":
+                with state.lock:
+                    state.unremove(wid)
+                if name:
+                    state.set_wearer(wid, name)
         def forgot(role, old, new):
             if role == "wearable":
                 state.forget_wearable(old, f"set up again as {new}" if new else "factory reset",

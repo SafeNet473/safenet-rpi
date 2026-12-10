@@ -64,7 +64,17 @@ check("Remove: its old alerts don't bring it back", "97" not in st.names["seen"]
 st.feed("SN t=21.0 SIGHT w=92 a=3 avg=-60 max=-58 n=2 seq=6 worn=1 batt=80 vbat=3900 chg=discharging")
 with st.lock:
     st.remember_seen(5000.0)
-check("heard again: back on the list", "92" in st.names["seen"] and "92" in st.phone_wearers())
+check("heard again: still hidden", "92" not in st.names["seen"] and "92" not in st.phone_wearers())
+st2 = d.State("/dev/null", names)
+st2.feed("SN t=1.0 SIGHT w=92 a=3 avg=-60 max=-58 n=2 seq=6 worn=1 batt=80 vbat=3900 chg=discharging")
+check("after a restart: still removed, still hidden", "92" in st2.removed and "92" not in st2.wearables)
+with st.lock:
+    st.unremove("92")  # set up again from the dashboard
+st.feed("SN t=22.0 SIGHT w=92 a=3 avg=-60 max=-58 n=2 seq=7 worn=1 batt=80 vbat=3900 chg=discharging")
+with st.lock:
+    st.remember_seen(5000.0)
+check("set up again: back on the list", "92" in st.names["seen"] and "92" in st.phone_wearers()
+      and "92" not in json.load(open(names))["removed"])
 check("names kept", json.load(open(names))["wearables"] == {"93": "joe"})
 
 print("ALL PASS" if ok else "SOME FAILED")
