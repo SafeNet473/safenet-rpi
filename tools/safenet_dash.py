@@ -550,6 +550,17 @@ class State:
                 f"its name and numbers moved to Wearable {to}" if to else
                 "the hub forgot it (name, numbers, reminders, call key)"))
 
+    def forget_anchor(self, aid, why):
+        """A factory reset anchor no longer has number aid. Its ESP32 left the
+        mesh, so no HELLO will say so: drop the number here, or ids_in_use()
+        blocks it until the dashboard restarts. A live anchor that really has
+        aid says so again in its next HELLO (3 s)."""
+        with self.lock:
+            for a in self.anchors.values():
+                if a["id"] == aid:
+                    a.update(id=None, connected=False)
+            self.event("root", f"Anchor {aid} {why}: its number is free")
+
     def ids_in_use(self, role):
         """IDs of the anchors (HELLO, inventory) or wearables this page knows,
         for guided setup: a factory board's build ID may already be on the mesh."""
@@ -1639,6 +1650,8 @@ def main():
             if role == "wearable":
                 state.forget_wearable(old, f"set up again as {new}" if new else "factory reset",
                                       move_to=new)
+            elif role == "anchor":
+                state.forget_anchor(old, f"set up again as {new}" if new else "factory reset")
         state.setup = sn_setup.Setup(on_done=set_up, taken=state.ids_in_use, on_forget=forgot)
         state.setup.start()
     threading.Thread(target=reader, args=(state, log, not args.port), daemon=True).start()
