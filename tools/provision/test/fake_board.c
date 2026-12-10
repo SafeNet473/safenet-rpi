@@ -170,7 +170,7 @@ int main(int argc, char **argv)
 			} else {
 				snprintf(b, sizeof(b),
 					 "SN-PROV v=2 kind=nrf role=%s company=0x%04x id=%d key=%d prov=%d fw=%s board=%s uid=%s\r\n",
-					 sn_prov_role_name(base_role), site ? site : 0xFFFF,
+					 sn_prov_role_name(base_role), site ? site : (int)strtol(env_or("FAKE_COMPANY", "0xffff"), NULL, 16),
 					 site ? dev_id : (getenv("FAKE_ID") ? atoi(getenv("FAKE_ID")) : (base_role == SN_ROLE_ANCHOR ? 1 : 64)),
 					 has_key && site, site != 0,
 					 SN_FW_VERSION, getenv("FAKE_BOARD") ? getenv("FAKE_BOARD") : "promicro_nrf52840", getenv("FAKE_UID") ? getenv("FAKE_UID") : (base_role == SN_ROLE_ANCHOR ? "a1b2c3d4e5f60708" : "1122334455667788"));

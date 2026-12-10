@@ -399,6 +399,20 @@ class Setup:
             out["esp"] = self._esp(port, sp.esp_status, 3.0)
         self._set(port, **out, resetting=False, node=node_id(port))
 
+    @staticmethod
+    def _beacon_id(info, reg):
+        """The number a board not in the registry beacons under at this site:
+        a bench build keeps its built-in company and ID after SN ERASE, so the
+        dashboard hears it (and lists it again) until it is set up. None for a
+        factory image (company 0xFFFF) or a number another board holds here."""
+        if not reg.company or sp.company_of(info) != reg.company:
+            return None
+        wid = _int(info.get("id"))
+        if wid is None or any(d["kind"] == "nrf" and d["role"] == info.get("role")
+                              and d["id"] == wid for d in reg.devices):
+            return None
+        return wid
+
     def _run(self, port, info, name, want_id=None):
         def step(text):
             with self.lock:
@@ -409,7 +423,7 @@ class Setup:
         try:
             reg = self.registry()
             known = reg.find(info.get("uid", "?"), "nrf")
-            old = known["id"] if known else None
+            old = known["id"] if known else self._beacon_id(info, reg)
             role, dev_id, key_hex, cmd = sp.plan_nrf(info, reg, self.keys, taken=self._taken(info),
                                                      want_id=want_id)
             step(f"Giving it {role} ID {dev_id} and company 0x{reg.company:04X}"

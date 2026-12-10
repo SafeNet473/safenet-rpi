@@ -432,6 +432,32 @@ check("new number: name and numbers moved 100 -> 101", b["state"] == "done"
 check("new number: 100's key gone, 101 has one", "100" not in json.loads(keys_path.read_text())
       and len(json.loads(keys_path.read_text()).get("101", "")) == 32)
 
+# --- a bench build keeps its built-in company and number after SN ERASE, so the
+# hub hears it as that number until it is set up (wearable 94, 2026-12-10)
+we = board("wearable", "we", fake_board="safenet_wearable", fake_uid="e1e1e1e1e1e1e1e1",
+           fake_company="0xfffe", fake_id=110)
+plugged_ports[we] = we
+state.feed("SN t=30.0 SIGHT w=110 a=3 avg=-50 max=-48 n=2 seq=1 worn=0 batt=99 vbat=4200 chg=charging")
+with state.lock:
+    state.remember_seen(time.time())
+check("bench board beaconing 110 is listed", "110" in state.wearables and "110" in state.names["seen"])
+b = wait(we, ("ready",))
+check("set up as 111 -> 204", post("/setup/start", {"port": we, "id": 111})[0] == 204)
+check("we is 111", wait(we, ("done", "failed"), 30)["state"] == "done")
+check("its old beacon number 110 is forgotten", "110" not in state.wearables
+      and "110" not in state.names["seen"])
+reg = sp.Registry.load(reg_path)
+held = next(x["id"] for x in reg.devices if x["kind"] == "nrf" and x["role"] == "wearable"
+            and x["uid"] != "e1e1e1e1e1e1e1e1")
+wf = board("wearable", "wf", fake_board="safenet_wearable", fake_uid="f1f1f1f1f1f1f1f1",
+           fake_company="0xfffe", fake_id=held)
+plugged_ports[wf] = wf
+state.feed(f"SN t=31.0 SIGHT w={held} a=3 avg=-50 max=-48 n=2 seq=1 worn=0 batt=99 vbat=4200 chg=charging")
+wait(wf, ("ready",))
+check("set up as 112 -> 204", post("/setup/start", {"port": wf, "id": 112})[0] == 204)
+check("wf is 112", wait(wf, ("done", "failed"), 30)["state"] == "done")
+check(f"a number another board holds ({held}) is not forgotten", str(held) in state.wearables)
+
 code, why = post("/wearer/remove", {"id": 101, "pin": "0000"})
 check("remove with a wrong PIN -> 403", code == 403)
 state.alerts.append({"n": 99, "w": "101", "seq": 1, "kind": "FALL", "acked": None, "anchor": None,
